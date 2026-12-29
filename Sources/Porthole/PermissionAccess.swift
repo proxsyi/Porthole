@@ -4,7 +4,7 @@ import Combine
 
 /// Apple's granular permission check is advisory. The native driver must still
 /// check the actual AX request result and selected process/window on each use.
-@MainActor enum ScopedAccessibility {
+enum ScopedAccessibility {
     static var isGranular: Bool {
         if #available(macOS 27.3, *) { return true }
         return false

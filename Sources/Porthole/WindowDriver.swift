@@ -4,6 +4,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import ImageIO
+import os
 @preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
@@ -18,13 +19,14 @@ struct WindowCandidate: Identifiable, Hashable, Sendable {
 }
 
 enum WindowDriverError: LocalizedError {
-    case permission, invalidTarget, invalidWindow, unsafeWindow, notFocused, invalidAction, unavailable
+    case permission, invalidTarget, invalidWindow, notFocused, invalidAction, unavailable
+    case unsafeWindow(String)
     var errorDescription: String? {
         switch self {
         case .permission: "Screen Recording and control of the selected app are required. Grant access manually in System Settings if you choose."
         case .invalidTarget: "Choose a running, explicitly approved development app in your home folder."
         case .invalidWindow: "The selected native window cannot be identified unambiguously."
-        case .unsafeWindow: "The accessibility tree is unavailable, ambiguous, or indicates a potentially sensitive surface. Capture and control are blocked."
+        case .unsafeWindow(let reason): "Preview blocked: \(reason)."
         case .notFocused: "Input requires the selected native window. Unsupported background actions require the target already be frontmost; Porthole never activates it."
         case .invalidAction: "The requested input is outside the permitted native-window action set."
         case .unavailable: "The selected window could not be captured."
@@ -33,19 +35,41 @@ enum WindowDriverError: LocalizedError {
 }
 
 @MainActor final class WindowDriver {
-    private struct CheckedWindow {
+    private struct CheckedWindow: @unchecked Sendable {
         let app: AXUIElement
         let window: AXUIElement
         let rect: CGRect
         let elements: [BridgeElement]
+        let blockedControls: [AXUIElement]
+        let blockedRects: [CGRect]
+        let nodeCount: Int
+        let elapsed: Duration
+    }
+
+    private struct InspectedTree {
+        let elements: [BridgeElement]
+        let blockedControls: [AXUIElement]
+        let blockedRects: [CGRect]
+        let nodeCount: Int
+        let elapsed: Duration
+    }
+
+    private struct MetadataSnapshot {
+        let values: [String: CFTypeRef]
+        let permitsInput: Bool
     }
 
     private struct Snapshot {
         let frame: BridgeFrame
         let rect: CGRect
         let time: ContinuousClock.Instant
+        let capturedAt: ContinuousClock.Instant
     }
 
+    // AX handles are opaque immutable references. All complete inspections run
+    // serially off the UI actor; no input is dispatched while an inspection is pending.
+    private let inspector = DispatchQueue(label: "com.proxsyi.porthole.native-inspector", qos: .userInitiated)
+    private var inputInProgress = false
     private var approved: WindowCandidate?
     private var generation = UUID()
     private var filter: SCContentFilter?
@@ -53,13 +77,13 @@ enum WindowDriverError: LocalizedError {
     private var snapshot: Snapshot?
     private(set) var lastFailure: String?
 
-    static func hasPermissions(target: String) -> Bool {
+    nonisolated static func hasPermissions(target: String) -> Bool {
         CGPreflightScreenCaptureAccess() && ScopedAccessibility.trusted(target: target)
     }
 
     // Deliberately restricted to local development builds owned by the user, not
     // system applications or normal installed third-party applications.
-    static func targetIdentity(_ url: URL) throws -> (URL, String) {
+    nonisolated static func targetIdentity(_ url: URL) throws -> (URL, String) {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
         guard canonical.isFileURL, canonical.path.hasPrefix(home + "/"),
@@ -104,7 +128,11 @@ enum WindowDriverError: LocalizedError {
             $0.windowLayer == 0 && $0.isOnScreen
         }
         guard matched.count == 1, let selected = matched.first else { throw WindowDriverError.invalidWindow }
-        _ = try Self.check(candidate)
+        let initial = try await inspectAsync(candidate)
+        guard generation == intent, !Task.isCancelled else { throw CancellationError() }
+        // Local diagnostics contain only counts/timing, never accessibility labels or values.
+        let ms = Int(initial.elapsed.components.seconds * 1000 + initial.elapsed.components.attoseconds / 1_000_000_000_000_000)
+        Logger(subsystem: "com.proxsyi.porthole", category: "NativeInspection").info("Initial AX inspection: \(initial.nodeCount, privacy: .public) nodes, \(ms, privacy: .public) ms")
         generation = UUID()
         let selectedGeneration = generation
         approved = candidate
@@ -126,6 +154,7 @@ enum WindowDriverError: LocalizedError {
         approved = nil
         filter = nil
         snapshot = nil
+        inputInProgress = false
         lastFailure = nil
     }
 
@@ -140,17 +169,29 @@ enum WindowDriverError: LocalizedError {
         lastFailure = (error as? WindowDriverError)?.errorDescription ?? WindowDriverError.unavailable.errorDescription
     }
 
+    private func inspectAsync(_ candidate: WindowCandidate) async throws -> CheckedWindow {
+        try await withCheckedThrowingContinuation { continuation in
+            inspector.async {
+                do { continuation.resume(returning: try Self.check(candidate)) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
     func frame() -> BridgeFrame? {
-        guard let approved, let snapshot,
-              snapshot.time.duration(to: .now) < .seconds(2) else { return nil }
+        guard !inputInProgress, let approved, let snapshot,
+              snapshot.time.duration(to: .now) < .seconds(2),
+              snapshot.capturedAt.duration(to: .now) < .seconds(5) else { return nil }
         do {
-            let checked = try Self.check(approved)
-            guard Self.sameRect(checked.rect, snapshot.rect) else {
+            // This JPEG only exists after complete pre- and post-capture proofs.
+            // Do not repeat the full scan for separate GET /frame and /state requests.
+            // Revocation, process/window identity or geometry change still blocks every delivery.
+            let current = try Self.verifiedGeometry(approved)
+            guard Self.sameRect(current.rect, snapshot.rect) else {
                 self.snapshot = nil
                 return nil
             }
-            return BridgeFrame(jpeg: snapshot.frame.jpeg, width: snapshot.frame.width,
-                               height: snapshot.frame.height, elements: checked.elements)
+            return snapshot.frame
         } catch {
             block(error)
             return nil
@@ -158,11 +199,11 @@ enum WindowDriverError: LocalizedError {
     }
 
     private func refresh(_ token: UUID) async {
-        guard generation == token, let approved, let filter else { return }
+        guard generation == token, !inputInProgress, let approved, let filter else { return }
         do {
-            // The window is checked both before capture and after the async screenshot
-            // completes. A third check occurs immediately before delivery or input.
-            let first = try Self.check(approved)
+            // Complete two proofs on the serial worker; no partial image delivery.
+            let first = try await inspectAsync(approved)
+            guard generation == token, !Task.isCancelled, !inputInProgress else { return }
             let config = SCStreamConfiguration()
             let scale = min(1, 1280 / first.rect.width, 960 / first.rect.height)
             config.width = max(1, Int((first.rect.width * scale).rounded()))
@@ -177,8 +218,10 @@ enum WindowDriverError: LocalizedError {
             config.scalesToFit = true
             config.preservesAspectRatio = true
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let capturedAt = ContinuousClock.now
             guard generation == token, !Task.isCancelled else { return }
-            let second = try Self.check(approved)
+            let second = try await inspectAsync(approved)
+            guard generation == token, !Task.isCancelled, !inputInProgress else { return }
             guard Self.sameRect(first.rect, second.rect),
                   image.width == config.width, image.height == config.height else {
                 snapshot = nil
@@ -192,9 +235,13 @@ enum WindowDriverError: LocalizedError {
             guard CGImageDestinationFinalize(destination), data.length > 0, data.length <= 2_000_000 else {
                 throw WindowDriverError.unavailable
             }
+            // Recheck exact lightweight identity/geometry once after the second proof;
+            // only now publish the verified JPEG and measure complete frame cadence.
+            let current = try Self.verifiedGeometry(approved)
+            guard Self.sameRect(current.rect, second.rect) else { snapshot = nil; return }
             snapshot = Snapshot(frame: BridgeFrame(jpeg: data as Data, width: image.width, height: image.height,
                                                    elements: second.elements),
-                                rect: second.rect, time: .now)
+                                rect: second.rect, time: .now, capturedAt: capturedAt)
         } catch {
             guard generation == token else { return }
             block(error)
@@ -202,16 +249,24 @@ enum WindowDriverError: LocalizedError {
     }
 
     func perform(_ action: BridgeAction) async throws {
-        guard let candidate = approved, let snapshot,
-              snapshot.time.duration(to: .now) < .seconds(2) else { throw WindowDriverError.invalidWindow }
+        guard !inputInProgress, let candidate = approved, let snapshot,
+              snapshot.time.duration(to: .now) < .seconds(2),
+              snapshot.capturedAt.duration(to: .now) < .seconds(5) else { throw WindowDriverError.invalidWindow }
+        let intent = generation
+        inputInProgress = true
+        defer { if generation == intent { inputInProgress = false } }
         let checked: CheckedWindow
         do {
-            checked = try Self.check(candidate)
+            checked = try await inspectAsync(candidate)
+            guard generation == intent, !Task.isCancelled else { throw CancellationError() }
+            let current = try Self.verifiedGeometry(candidate)
+            guard Self.sameRect(current.rect, checked.rect) else { throw WindowDriverError.invalidWindow }
         } catch {
-            block(error)
+            if generation == intent { block(error) }
             throw error
         }
-        guard Self.sameRect(snapshot.rect, checked.rect) else {
+        guard Self.sameRect(snapshot.rect, checked.rect),
+              snapshot.frame.elements.map({ $0.role }) == checked.elements.map({ $0.role }) else {
             self.snapshot = nil
             throw WindowDriverError.invalidWindow
         }
@@ -234,6 +289,10 @@ enum WindowDriverError: LocalizedError {
                   let hit, try Self.belongsToWindow(hit, checked.window) else {
                 throw WindowDriverError.invalidAction
             }
+            guard !checked.blockedRects.contains(where: { $0.contains(p) }) else {
+                throw WindowDriverError.invalidAction
+            }
+            try Self.verifyInputPath(hit, checked: checked)
             return (p, hit)
         }
 
@@ -344,8 +403,23 @@ enum WindowDriverError: LocalizedError {
         guard let value = try attribute(checked.app, kAXFocusedUIElementAttribute),
               let focus = element(value),
               try belongsToWindow(focus, checked.window) else { throw WindowDriverError.notFocused }
-        try ensureNonSensitive(focus)
+        try verifyInputPath(focus, checked: checked)
         return focus
+    }
+
+    private static func verifyInputPath(_ item: AXUIElement, checked: CheckedWindow) throws {
+        var current = item
+        for _ in 0..<32 {
+            if CFEqual(current, checked.window) { return }
+            guard !checked.blockedControls.contains(where: { CFEqual($0, current) }) else {
+                throw WindowDriverError.invalidAction
+            }
+            try ensureNonSensitive(current)
+            guard let raw = try attribute(current, kAXParentAttribute), let parent = element(raw),
+                  !CFEqual(current, parent) else { throw WindowDriverError.invalidAction }
+            current = parent
+        }
+        throw WindowDriverError.invalidAction
     }
 
     private static func backgroundPress(_ item: AXUIElement, window: AXUIElement) throws {
@@ -430,7 +504,7 @@ enum WindowDriverError: LocalizedError {
         return false
     }
 
-    private static func verifyProcess(_ candidate: WindowCandidate) throws {
+    private nonisolated static func verifyProcess(_ candidate: WindowCandidate) throws {
         let (url, identifier) = try targetIdentity(candidate.bundleURL)
         guard identifier == candidate.bundleIdentifier, url == candidate.bundleURL,
               let process = NSRunningApplication(processIdentifier: candidate.pid),
@@ -441,12 +515,12 @@ enum WindowDriverError: LocalizedError {
         }
     }
 
-    private static func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
+    private nonisolated static func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX-b.minX) <= 2 && abs(a.minY-b.minY) <= 2 &&
         abs(a.width-b.width) <= 2 && abs(a.height-b.height) <= 2
     }
 
-    private static func check(_ candidate: WindowCandidate) throws -> CheckedWindow {
+    private nonisolated static func verifiedGeometry(_ candidate: WindowCandidate) throws -> (rect: CGRect, title: String) {
         try verifyProcess(candidate)
         guard hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
         guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, candidate.windowID) as? [[String: Any]],
@@ -454,60 +528,73 @@ enum WindowDriverError: LocalizedError {
               (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == candidate.windowID,
               (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == candidate.pid,
               (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
               let bounds = row[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
               rect.width >= 120, rect.height >= 100,
               let title = row[kCGWindowName as String] as? String, !title.isEmpty,
               !sensitive(title) else { throw WindowDriverError.invalidWindow }
+        return (rect, title)
+    }
+
+    private nonisolated static func check(_ candidate: WindowCandidate) throws -> CheckedWindow {
+        let (rect, title) = try verifiedGeometry(candidate)
         let app = AXUIElementCreateApplication(candidate.pid)
-        guard AXUIElementSetMessagingTimeout(app, 0.15) == .success,
-              let list = try attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
-            throw WindowDriverError.unsafeWindow
+        let timeoutResult = AXUIElementSetMessagingTimeout(app, 0.15)
+        guard timeoutResult == .success else { throw WindowDriverError.unsafeWindow("AX messaging setup failed (\(timeoutResult.rawValue))") }
+        guard let list = try attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
+            throw WindowDriverError.unsafeWindow("app did not expose a window list")
         }
         var matches: [AXUIElement] = []
         for window in list {
             guard let windowTitle = try attribute(window, kAXTitleAttribute) as? String,
                   let windowRect = try geometry(window) else {
                 // Refuse an uninspectable sibling rather than guessing.
-                throw WindowDriverError.unsafeWindow
+                throw WindowDriverError.unsafeWindow("a sibling window lacks verifiable geometry or title")
             }
             if windowTitle == title, sameRect(windowRect, rect) { matches.append(window) }
         }
         guard matches.count == 1, let window = matches.first else { throw WindowDriverError.invalidWindow }
-        let elements = try inspect(window, inside: rect)
-        return CheckedWindow(app: app, window: window, rect: rect, elements: elements)
+        let tree = try inspect(window, inside: rect)
+        return CheckedWindow(app: app, window: window, rect: rect, elements: tree.elements,
+                             blockedControls: tree.blockedControls, blockedRects: tree.blockedRects,
+                             nodeCount: tree.nodeCount, elapsed: tree.elapsed)
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) throws -> CFTypeRef? {
+    private nonisolated static func attribute(_ element: AXUIElement, _ name: String) throws -> CFTypeRef? {
         var result: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, name as CFString, &result) {
+        let status = AXUIElementCopyAttributeValue(element, name as CFString, &result)
+        switch status {
         case .success: return result
         case .attributeUnsupported, .noValue: return nil
         case .apiDisabled: throw WindowDriverError.permission
-        default: throw WindowDriverError.unsafeWindow
+        default: throw WindowDriverError.unsafeWindow("AX \(name) request failed (\(status.rawValue))")
         }
     }
 
-    private static func element(_ value: CFTypeRef) -> AXUIElement? {
+    private nonisolated static func element(_ value: CFTypeRef) -> AXUIElement? {
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private static func geometry(_ element: AXUIElement) throws -> CGRect? {
-        guard let p = try attribute(element, kAXPositionAttribute),
-              let s = try attribute(element, kAXSizeAttribute),
+    private nonisolated static func geometry(_ element: AXUIElement) throws -> CGRect? {
+        try geometry(position: attribute(element, kAXPositionAttribute), size: attribute(element, kAXSizeAttribute))
+    }
+
+    private nonisolated static func geometry(position: CFTypeRef?, size dimensions: CFTypeRef?) throws -> CGRect? {
+        guard let p = position, let s = dimensions,
               CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
         var position = CGPoint.zero, size = CGSize.zero
         guard AXValueGetValue(unsafeDowncast(p, to: AXValue.self), .cgPoint, &position),
               AXValueGetValue(unsafeDowncast(s, to: AXValue.self), .cgSize, &size),
               position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite,
-              size.width >= 0, size.height >= 0 else { throw WindowDriverError.unsafeWindow }
+              size.width >= 0, size.height >= 0 else { throw WindowDriverError.unsafeWindow("invalid accessibility geometry") }
         return CGRect(origin: position, size: size)
     }
 
     // Read only accessibility metadata locally to screen for credential-related
     // labels. Never read AXValue or transmit titles/labels/identifiers to the web.
-    private static func sensitive(_ string: String) -> Bool {
+    private nonisolated static func sensitive(_ string: String) -> Bool {
         let value = string.lowercased()
         let indicators = ["password", "passcode", "passphrase", "credential", "secret", "private key",
                           "api key", "apikey", "access token", "refresh token", "one time code",
@@ -519,48 +606,186 @@ enum WindowDriverError: LocalizedError {
             value.range(of: #"\b(pin|otp)\b"#, options: .regularExpression) != nil
     }
 
-    private static func ensureNonSensitive(_ item: AXUIElement) throws {
-        guard let role = try attribute(item, kAXRoleAttribute) as? String, !role.isEmpty,
-              role != "AXUnknown", role != "AXWebArea", !sensitive(role) else {
-            throw WindowDriverError.unsafeWindow
+    // Query exactly the metadata the target advertises. Unsupported optional
+    // attributes must not be probed as if they were required AX properties.
+    nonisolated static let safetyMetadataNames = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute,
+                                     "AXIdentifier", "AXPlaceholderValue", "AXLabel"]
+    nonisolated static let inspectionNames = [kAXRoleAttribute, kAXSubroleAttribute] + safetyMetadataNames +
+        [kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
+
+    nonisolated static func advertisedInspectionNames(_ advertised: Set<String>) throws -> [String] {
+        guard advertised.contains(kAXRoleAttribute) else {
+            throw WindowDriverError.unsafeWindow("accessibility item does not advertise a role")
         }
-        let subrole = try attribute(item, kAXSubroleAttribute) as? String
-        guard subrole.map({ !sensitive($0) }) ?? true else { throw WindowDriverError.unsafeWindow }
-        let names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute,
-                     "AXIdentifier", "AXPlaceholderValue", "AXLabel"]
+        return inspectionNames.filter { advertised.contains($0) }
+    }
+
+    private nonisolated static let passiveRoles: Set<String> = ["AXWindow", "AXGroup", "AXStaticText", "AXImage",
+        "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXSeparator",
+        "AXRadioGroup", "AXList", "AXRow", "AXColumn", "AXOutline", "AXTable"]
+    private nonisolated static let interactiveRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXTextField",
+        "AXTextArea", "AXComboBox", "AXSlider", "AXPopUpButton", "AXDisclosureTriangle", "AXTab", "AXMenuButton",
+        "AXLink", "AXMenu", "AXMenuItem", "AXScrollBar", "AXStepper", "AXSheet", "AXDialog", "AXWebArea"]
+
+    // Standard controls are not text-entry surfaces, even if they have an
+    // AXValue (e.g. a checkbox). If their optional description is unavailable,
+    // an independently labeled one remains actionable. An unlabeled one is
+    // visible only, and its entire hit region/path is blocked for input.
+    private nonisolated static let standardNonTextControls: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton",
+        "AXSlider", "AXPopUpButton", "AXDisclosureTriangle", "AXTab", "AXMenuButton", "AXLink", "AXScrollBar", "AXStepper"]
+    enum DescriptionDisposition: Equatable { case trusted, displayOnly, reject }
+
+    nonisolated static func unavailableDescriptionDisposition(_ values: [String: CFTypeRef], verifiedRoot: Bool) throws -> DescriptionDisposition {
+        let role = try checkSafetyMetadata(values)
+        guard passiveRoles.contains(role) || standardNonTextControls.contains(role) else { return .reject }
+        if role == "AXWindow" && !verifiedRoot { return .reject }
+        // Other successfully queried, non-sensitive metadata must identify the
+        // passive node. A structural unlabeled container can instead be proved by
+        // its non-empty, completely inspected child list (checked by the caller).
+        let hasAlternateLabel = safetyMetadataNames.filter { $0 != kAXDescriptionAttribute }.contains { name in
+            (values[name] as? String).map { !$0.isEmpty } ?? false
+        }
+        if hasAlternateLabel { return .trusted }
+        if standardNonTextControls.contains(role) { return .displayOnly }
+        let structuralRoles: Set<String> = ["AXGroup", "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXScrollArea",
+            "AXLayoutArea", "AXRadioGroup", "AXList", "AXRow", "AXColumn", "AXOutline", "AXTable"]
+        return structuralRoles.contains(role) && (values[kAXChildrenAttribute] as? [AXUIElement]).map { !$0.isEmpty } == true ? .trusted : .reject
+    }
+
+    private nonisolated static func metadata(_ item: AXUIElement, verifiedRoot: Bool = false) throws -> MetadataSnapshot {
+        var names: CFArray?
+        let status = AXUIElementCopyAttributeNames(item, &names)
+        guard status == .success, let advertised = names as? [String] else {
+            if status == .apiDisabled { throw WindowDriverError.permission }
+            throw WindowDriverError.unsafeWindow("AX attribute discovery failed (\(status.rawValue))")
+        }
+        let requested = try advertisedInspectionNames(Set(advertised))
+        var result: CFArray?
+        let read = AXUIElementCopyMultipleAttributeValues(item, requested as CFArray,
+                                                         AXCopyMultipleAttributeOptions(rawValue: 0), &result)
+        guard read == .success, let result, CFArrayGetCount(result) == requested.count else {
+            if read == .apiDisabled { throw WindowDriverError.permission }
+            throw WindowDriverError.unsafeWindow("AX metadata batch failed (\(read.rawValue))")
+        }
+        var values: [String: CFTypeRef] = [:]
+        var unavailableDescription = false
+        for (index, name) in requested.enumerated() {
+            guard let value = CFArrayGetValueAtIndex(result, index) else {
+                throw WindowDriverError.unsafeWindow("AX metadata returned an invalid value")
+            }
+            let object: CFTypeRef = Unmanaged<AnyObject>.fromOpaque(value).takeUnretainedValue()
+            if CFGetTypeID(object) == CFNullGetTypeID() { continue }
+            if CFGetTypeID(object) == AXValueGetTypeID() {
+                let wrapped = unsafeDowncast(object, to: AXValue.self)
+                if AXValueGetType(wrapped) == .axError {
+                    var error = AXError.failure
+                    guard AXValueGetValue(wrapped, .axError, &error) else {
+                        throw WindowDriverError.unsafeWindow("AX metadata returned an invalid error")
+                    }
+                    switch error {
+                    case .attributeUnsupported, .noValue: continue
+                    case .apiDisabled: throw WindowDriverError.permission
+                    case .failure where name == kAXDescriptionAttribute:
+                        // Retry the single optional getter once. Never mask generic
+                        // failures for any other metadata or an unknown/writable role.
+                        var retryValue: CFTypeRef?
+                        let retry = AXUIElementCopyAttributeValue(item, name as CFString, &retryValue)
+                        switch retry {
+                        case .success:
+                            if let retryValue { values[name] = retryValue }
+                        case .attributeUnsupported, .noValue: break
+                        case .apiDisabled: throw WindowDriverError.permission
+                        case .failure: unavailableDescription = true
+                        default: throw WindowDriverError.unsafeWindow("AX advertised description retry failed (\(retry.rawValue))")
+                        }
+                        continue
+                    default: throw WindowDriverError.unsafeWindow("AX advertised \(name) request failed (\(error.rawValue))")
+                    }
+                }
+            }
+            values[name] = object
+        }
+        var permitsInput = true
+        if unavailableDescription {
+            switch try unavailableDescriptionDisposition(values, verifiedRoot: verifiedRoot) {
+            case .trusted: break
+            case .displayOnly: permitsInput = false
+            case .reject:
+                let role = values[kAXRoleAttribute] as? String ?? "unknown"
+                let kind = passiveRoles.contains(role) || interactiveRoles.contains(role) ? role : "unknown role"
+                throw WindowDriverError.unsafeWindow("optional AX description unavailable for \(kind); insufficient independent metadata")
+            }
+        }
+        return MetadataSnapshot(values: values, permitsInput: permitsInput)
+    }
+
+    private nonisolated static func ensureNonSensitive(_ item: AXUIElement) throws {
+        let metadata = try metadata(item)
+        _ = try checkSafetyMetadata(metadata.values)
+        guard metadata.permitsInput else { throw WindowDriverError.invalidAction }
+    }
+
+    nonisolated static func checkSafetyMetadata(_ values: [String: CFTypeRef]) throws -> String {
+        guard let role = values[kAXRoleAttribute] as? String, !role.isEmpty,
+              role != "AXUnknown", role != "AXWebArea", !sensitive(role) else {
+            throw WindowDriverError.unsafeWindow("unknown, unsupported or sensitive accessibility role")
+        }
+        if let raw = values[kAXSubroleAttribute] {
+            guard let subrole = raw as? String, !sensitive(subrole) else {
+                throw WindowDriverError.unsafeWindow("unknown or sensitive accessibility subrole")
+            }
+        }
         var hasLabel = false
-        for name in names {
-            if let value = try attribute(item, name) as? String, !value.isEmpty {
-                hasLabel = true
-                guard !sensitive(value) else { throw WindowDriverError.unsafeWindow }
+        for name in safetyMetadataNames {
+            if let raw = values[name] {
+                guard let value = raw as? String else {
+                    throw WindowDriverError.unsafeWindow("unexpected accessibility metadata type (\(name))")
+                }
+                if !value.isEmpty {
+                    hasLabel = true
+                    guard !sensitive(value) else { throw WindowDriverError.unsafeWindow("sensitive accessibility metadata (\(name))") }
+                }
             }
         }
         // Unknown or unlabeled writable text fields are not trusted. The parent
         // application's explicit sanitized development opt-in is still necessary:
         // inaccessible custom-drawn secrets cannot be inferred by accessibility.
         if ["AXTextField", "AXTextArea", "AXComboBox"].contains(role), !hasLabel {
-            throw WindowDriverError.unsafeWindow
+            throw WindowDriverError.unsafeWindow("unlabeled editable accessibility field")
         }
+        return role
     }
 
-    private static func inspect(_ root: AXUIElement, inside bounds: CGRect) throws -> [BridgeElement] {
+    private nonisolated static func inspect(_ root: AXUIElement, inside bounds: CGRect) throws -> InspectedTree {
         var stack = [root]
         var seen: [AXUIElement] = []
         var result: [BridgeElement] = []
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(300))
+        var blockedControls: [AXUIElement] = []
+        var blockedRects: [CGRect] = []
+        let started = ContinuousClock.now
+        let deadline = started.advanced(by: .seconds(4))
         let visibleRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea",
                                          "AXSlider", "AXPopUpButton", "AXComboBox", "AXDisclosureTriangle",
                                          "AXTab", "AXLink", "AXMenuButton", "AXScrollArea", "AXStepper"]
         while let item = stack.popLast() {
-            guard seen.count < 220, ContinuousClock.now < deadline else { throw WindowDriverError.unsafeWindow }
+            guard seen.count < 220 else { throw WindowDriverError.unsafeWindow("accessibility tree exceeds the node budget") }
+            guard ContinuousClock.now < deadline else { throw WindowDriverError.unsafeWindow("accessibility tree exceeded its inspection time budget (\(seen.count) nodes)") }
             if seen.contains(where: { CFEqual($0, item) }) { continue }
             seen.append(item)
-            try ensureNonSensitive(item)
-            guard let role = try attribute(item, kAXRoleAttribute) as? String else { throw WindowDriverError.unsafeWindow }
+            let meta = try metadata(item, verifiedRoot: CFEqual(item, root))
+            let values = meta.values
+            let role = try checkSafetyMetadata(values)
             // A sheet or dialog can contain credentials and might not be the selected
             // target; do not deliver or control it as an implicit child window.
-            guard role != "AXSheet", role != "AXDialog" else { throw WindowDriverError.unsafeWindow }
-            if visibleRoles.contains(role), let rect = try geometry(item) {
+            guard role != "AXSheet", role != "AXDialog" else { throw WindowDriverError.unsafeWindow("an unexpected sheet or dialog is present") }
+            if !meta.permitsInput {
+                guard let rect = try geometry(position: values[kAXPositionAttribute], size: values[kAXSizeAttribute]) else {
+                    throw WindowDriverError.unsafeWindow("display-only control lacks verifiable geometry")
+                }
+                blockedControls.append(item)
+                let clipped = rect.intersection(bounds)
+                if !clipped.isNull, clipped.width > 0, clipped.height > 0 { blockedRects.append(clipped) }
+            } else if visibleRoles.contains(role), let rect = try geometry(position: values[kAXPositionAttribute], size: values[kAXSizeAttribute]) {
                 let clipped = rect.intersection(bounds)
                 if !clipped.isNull, clipped.width > 0, clipped.height > 0 {
                     result.append(BridgeElement(role: role, x: (clipped.minX-bounds.minX)/bounds.width,
@@ -568,15 +793,22 @@ enum WindowDriverError: LocalizedError {
                                                 width: clipped.width/bounds.width, height: clipped.height/bounds.height))
                 }
             }
-            if let raw = try attribute(item, kAXChildrenAttribute) {
+            if let raw = values[kAXChildrenAttribute] {
                 guard let children = raw as? [AXUIElement], children.count <= 220 else {
-                    throw WindowDriverError.unsafeWindow
+                    throw WindowDriverError.unsafeWindow("accessibility child list is malformed or exceeds the node budget")
                 }
                 stack.append(contentsOf: children.reversed())
             }
         }
+        guard ContinuousClock.now < deadline else { throw WindowDriverError.unsafeWindow("accessibility tree exceeded its inspection time budget (\(seen.count) nodes)") }
         // No inspectable content beyond the window itself is not a usable proof.
-        guard seen.count > 1, !result.isEmpty else { throw WindowDriverError.unsafeWindow }
-        return result
+        guard seen.count > 1, !result.isEmpty || !blockedControls.isEmpty else { throw WindowDriverError.unsafeWindow("no inspectable controls found inside selected window") }
+        let eligibleOverlays = result.filter { control in
+            let region = CGRect(x: bounds.minX + control.x * bounds.width, y: bounds.minY + control.y * bounds.height,
+                                width: control.width * bounds.width, height: control.height * bounds.height)
+            return !blockedRects.contains(where: { $0.intersects(region) })
+        }
+        return InspectedTree(elements: eligibleOverlays, blockedControls: blockedControls, blockedRects: blockedRects,
+                             nodeCount: seen.count, elapsed: started.duration(to: .now))
     }
 }

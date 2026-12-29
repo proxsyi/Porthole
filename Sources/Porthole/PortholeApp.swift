@@ -229,7 +229,7 @@ struct PortholeView: View {
     private func discover() async {
         guard let installation, permissionOK else { return }
         busy = true; defer { busy = false }
-        do { candidates = try await WindowDriver.discover(bundleURL: installation.appURL); selected = nil; error = candidates.isEmpty ? "Start the exact development app first." : "" }
+        do { candidates = try await WindowDriver.discover(bundleURL: installation.appURL); selected = nil; error = candidates.isEmpty ? "Open the selected app’s window on this desktop, then find windows again." : "" }
         catch { self.error = error.localizedDescription }
     }
     private func startFixture() async {

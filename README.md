@@ -60,7 +60,7 @@ Official Developer ID–signed releases check for updates on launch and install 
 
 ## Security & limitations
 
-Porthole is for **sanitized development windows**, not production accounts, private documents, credentials or other sensitive content. An inaccessible or unsafe accessibility tree blocks capture or input, but accessibility metadata cannot identify every sensitive custom-drawn pixel.
+Porthole is for **sanitized development windows**, not production accounts, private documents, credentials or other sensitive content. An inaccessible or unsafe accessibility tree blocks capture or input, but accessibility metadata cannot identify every sensitive custom-drawn pixel. Porthole inspects advertised metadata off the UI thread with bounded time and node counts before and after capture. If a standard non-text control has an unavailable optional description and cannot be independently labeled, it is display-only; its input and overlay are blocked. Unknown, sensitive, and unlabeled editable fields still block the preview.
 
 - No screen-wide capture, audio, recording, cloud streaming or public listener.
 - Per-session authentication, strict Host/Origin validation and bounded requests. Closing or stopping a session revokes its access.
