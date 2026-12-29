@@ -54,7 +54,19 @@ Gui supports plain HTML project folders. For a native project, after installing 
 ./scripts/install-gui-adapter --project /path/to/native/project
 ```
 
-Open the resulting `.porthole/gui` folder in Gui. Start the approved native preview in Porthole and connect Gui directly to the token-free `http://127.0.0.1:<port>/` address using its already-running app setting. Paste the link from **Copy link** into Porthole’s same-origin masked connection form, not Gui’s address bar. It is Git-ignored, has no dependencies, and does not recreate the app: actual source remains two directories above it. Pixel selections are visual references, not native SwiftUI source mappings. Stop Porthole to revoke access.
+1. Open the resulting `.porthole/gui` folder in Gui and approve only that local project. No dependencies or production build are required.
+2. Start the approved development window in Porthole. Check that the window is visible on the same desktop, and note the localhost port shown by Porthole.
+3. Connect Gui directly to the **token-free** address `http://127.0.0.1:<port>/` using its already-running app setting. Alternatively, the bundled [Gui CLI](https://usegui.com/docs) accepts the address and adapter folder:
+
+   ```sh
+   gui --url http://127.0.0.1:<port>/ /path/to/native/project/.porthole/gui
+   ```
+
+   If the `gui` command is not installed, use `Gui.app/Contents/Resources/bin/gui` directly (for example, inside `/Applications` or `~/Applications`).
+4. In Porthole, click **Copy link**. Paste that link only into the masked connection form on the Porthole page inside Gui; never into Gui’s app address, CLI arguments, source files or agent messages. The same-origin form erases the input and uses the session token in memory. Direct navigation avoids cross-origin requests; Porthole does not relax its Host, Origin, Fetch Metadata or CSP checks.
+5. When the page shows **Live · localhost**, interact with the approved native window. Stop Porthole when finished to revoke its session.
+
+The adapter is Git-ignored, has no dependencies, and does not recreate the app. The actual native source remains two directories above it. Pixel selections are visual references, not native SwiftUI source mappings; Gui’s project snapshot/undo is not a substitute for native source version control. Some controls may be display-only or require the native target to be frontmost. If the window is not discovered, bring that exact development app onto the current desktop or reopen its local development build.
 
 ## Features
 
@@ -76,7 +88,7 @@ Porthole is for **sanitized development windows**, not production accounts, priv
 - Per-session authentication, strict Host/Origin validation and bounded requests. Closing or stopping a session revokes its access.
 - Native input stays scoped to the verified target. Unsupported actions are rejected; some apps will be partially interactive or read-only.
 - A browser sees native pixels and optional control regions, not a real SwiftUI DOM or source mapping. It does not rewrite Swift code.
-- The native sample is verified. Integration with other native windows depends on their accessibility support and requires testing.
+- The native sample and a sanitized Basket SwiftUI preview are verified through the browser bridge, including changing a native destination selector from within Gui. Integration with other native windows depends on their accessibility support and requires testing.
 
 ## Development
 
