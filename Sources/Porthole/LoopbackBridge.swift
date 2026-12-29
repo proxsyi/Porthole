@@ -29,6 +29,42 @@ enum BridgeAction: Sendable {
     case resize(width: Int, height: Int)
 }
 
+/// A bootstrap nonce is not the session bearer. It is short-lived, single-use,
+/// and can only be exchanged by the same-origin local preview.
+struct GuiBootstrapGrant {
+    private let code: String
+    private let expires: ContinuousClock.Instant
+    private var consumed = false
+    init(code: String, expires: ContinuousClock.Instant) { self.code = code; self.expires = expires }
+    mutating func consume(_ proposed: String, now: ContinuousClock.Instant) -> Bool {
+        guard !consumed, now < expires else { return false }
+        let a = Array(code.utf8), b = Array(proposed.utf8)
+        guard a.count == b.count else { return false }
+        var difference: UInt8 = 0
+        for i in a.indices { difference |= a[i] ^ b[i] }
+        guard difference == 0 else { return false }
+        consumed = true
+        return true
+    }
+}
+
+/// Origin-tab reconnect tickets are bounded, rotated on redemption, and are
+/// never the session bearer. Their lifetime cannot survive native Stop.
+struct ReconnectGrantStore {
+    private var grants: [String: ContinuousClock.Instant] = [:]
+    mutating func insert(_ code: String, now: ContinuousClock.Instant) {
+        grants = grants.filter { $0.value > now }
+        if grants.count >= 8, let oldest = grants.min(by: { $0.value < $1.value }) { grants[oldest.key] = nil }
+        grants[code] = now.advanced(by: .seconds(300))
+    }
+    mutating func consume(_ code: String, now: ContinuousClock.Instant) -> Bool {
+        guard let expiry = grants.removeValue(forKey: code), expiry > now else { return false }
+        return true
+    }
+    mutating func remove(_ code: String) { grants[code] = nil }
+    mutating func revokeAll() { grants.removeAll() }
+}
+
 /// Loopback-only, single-session HTTP bridge. Browser input is restricted to a
 /// fixed action vocabulary; the native driver must independently authorize it.
 @MainActor
@@ -39,6 +75,10 @@ final class LoopbackBridge: ObservableObject {
     private var listener: NWListener?
     private var session: UUID?
     private var token: String?
+    private var guiBootstrap: GuiBootstrapGrant?
+    // Same-origin, tab-scoped one-use grants survive a reload; unlike cookies,
+    // they cannot leak to an unrelated server on a different localhost port.
+    private var reconnectGrants = ReconnectGrantStore()
     private var port: UInt16?
     private var startContinuation: CheckedContinuation<Void, Error>?
     private var startTimeout: Task<Void, Never>?
@@ -126,7 +166,7 @@ final class LoopbackBridge: ObservableObject {
     private func end(error: Error, status newStatus: String) {
         // Invalidate authorization before closing sockets or resuming callers.
         session = nil; token = nil; port = nil; url = nil
-        handler = nil; frameProvider = nil; inputInFlight = false
+        handler = nil; frameProvider = nil; inputInFlight = false; guiBootstrap = nil; reconnectGrants.revokeAll()
         startTimeout?.cancel(); startTimeout = nil
         let continuation = startContinuation; startContinuation = nil
         listener?.cancel(); listener = nil
@@ -138,12 +178,52 @@ final class LoopbackBridge: ObservableObject {
         continuation?.resume(throwing: error)
     }
 
+    /// Mint a fresh one-use nonce only in response to the native Open in Gui UI.
+    /// The CLI never receives the session bearer and an expired/used URL is inert.
+    func makeGuiBootstrapURL() throws -> URL {
+        guard session != nil, token != nil, let port else { throw Failure.stopped }
+        let code = try Self.randomSecret()
+        guard let address = URL(string: "http://127.0.0.1:\(port)/#connect-\(code)") else { throw Failure.bind }
+        guiBootstrap = GuiBootstrapGrant(code: code, expires: .now.advanced(by: .seconds(30)))
+        return address
+    }
+
+    func revokeGuiBootstrap() { guiBootstrap = nil }
+
+    // Only the isolated --fixture-server entry uses a disposable bearer for
+    // HTTP boundary regression tests. No real native session exposes one in a URL.
+    func fixtureAuthorizationForTest() -> String? { token }
+
+    private static func randomSecret() throws -> String {
+        var random = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw Failure.random }
+        return random.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func mintReconnectGrant() throws -> String {
+        let ticket = try Self.randomSecret()
+        reconnectGrants.insert(ticket, now: .now)
+        return ticket
+    }
+
+    private func consumeReconnectGrant(_ ticket: String) -> Bool {
+        reconnectGrants.consume(ticket, now: .now)
+    }
+
+    private func respondWithCredential(_ peer: UUID, token: String) {
+        do {
+            let ticket = try mintReconnectGrant()
+            let data = try JSONSerialization.data(withJSONObject: ["token": token, "reconnect": ticket])
+            respond(peer, status: 200, type: "application/json; charset=utf-8", body: data)
+        } catch { respond(peer, status: 503) }
+    }
+
     private func listenerChanged(_ state: NWListener.State, session id: UUID) {
         guard session == id else { return }
         switch state {
         case .ready:
             guard let localPort = listener?.port?.rawValue, localPort > 0,
-                  let token, let localURL = URL(string: "http://127.0.0.1:\(localPort)/#\(token)") else {
+                  token != nil, let localURL = URL(string: "http://127.0.0.1:\(localPort)/") else {
                 end(error: Failure.bind, status: "Local listener failed"); return
             }
             port = localPort; url = localURL; status = "Local bridge ready on 127.0.0.1"
@@ -273,10 +353,41 @@ final class LoopbackBridge: ObservableObject {
             default: break
             }
         }
+        if request.method == "POST", request.path == "/bootstrap" {
+            guard request.headers["origin"] == origin,
+                  request.headers["content-type"]?.lowercased() == "application/json",
+                  let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+                  Set(payload.keys) == ["code"], let code = payload["code"] as? String,
+                  code.utf8.count == 64, var grant = guiBootstrap,
+                  grant.consume(code, now: .now) else { respond(peerID, status: 403); return }
+            guiBootstrap = nil
+            respondWithCredential(peerID, token: token)
+            return
+        }
+        if request.method == "POST", request.path == "/resume" {
+            guard request.headers["origin"] == origin,
+                  request.headers["content-type"]?.lowercased() == "application/json",
+                  let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+                  Set(payload.keys) == ["code"], let code = payload["code"] as? String,
+                  code.utf8.count == 64, consumeReconnectGrant(code) else { respond(peerID, status: 403); return }
+            respondWithCredential(peerID, token: token)
+            return
+        }
         guard Self.constantEqual(request.headers["authorization"] ?? "", "Bearer \(token)") else {
             respond(peerID, status: 401); return
         }
         switch (request.method, request.path) {
+        case ("POST", "/renew"):
+            guard request.headers["origin"] == origin, request.headers["content-type"]?.lowercased() == "application/json",
+                  let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+                  Set(payload.keys) == ["previous"], let previous = payload["previous"] as? String,
+                  previous.isEmpty || previous.utf8.count == 64 else { respond(peerID, status: 403); return }
+            reconnectGrants.remove(previous)
+            do {
+                let next = try mintReconnectGrant()
+                let data = try JSONSerialization.data(withJSONObject: ["reconnect": next])
+                respond(peerID, status: 200, type: "application/json; charset=utf-8", body: data)
+            } catch { respond(peerID, status: 503) }
         case ("GET", "/frame"):
             guard let frame = validFrame() else { respond(peerID, status: 503); return }
             respond(peerID, status: 200, type: "image/jpeg", body: frame.jpeg)
@@ -410,7 +521,7 @@ final class LoopbackBridge: ObservableObject {
     <details class="typing" id="typing"><summary title="Send plain text to the selected window">Text</summary><div class="popover"><label for="text" class="sr-only">Plain text</label><input id="text" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="Plain text"><button id="send" type="button">Send</button></div></details>
     <details class="help"><summary aria-label="Preview help" title="Preview help">?</summary><div class="popover help-popover">Click the preview to type or scroll. Never enter credentials or private data. Stop the session in Porthole.</div></details>
     </section><div class="status"><span id="indicator" aria-hidden="true"></span><strong id="status" role="status">Connecting…</strong></div></header>
-    <main><div id="stage" tabindex="0" role="group" aria-label="Native window input area"><form id="connectSession" hidden autocomplete="off" aria-label="Connect native preview"><label for="sessionLink">Local Porthole session link</label><p>Copy link in Porthole and paste it here. The link stays out of the address bar.</p><input id="sessionLink" type="password" autocomplete="off" spellcheck="false" required placeholder="Paste session link"><button type="submit">Connect</button><p id="connectStatus" role="status"></p></form><p id="empty">Waiting for window…</p><div id="window"><img id="frame" alt="Live native window" draggable="false" hidden><div id="overlay" hidden aria-hidden="true"></div></div></div><p id="actionStatus" role="status"></p></main></body></html>
+    <main><div id="stage" tabindex="0" role="group" aria-label="Native window input area"><p id="empty">Waiting for window…</p><div id="window"><img id="frame" alt="Live native window" draggable="false" hidden><div id="overlay" hidden aria-hidden="true"></div></div></div><p id="actionStatus" role="status"></p></main></body></html>
     """#
     private static let css = #"""
     :root{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f5f5f6;color:#202124}
@@ -425,29 +536,37 @@ final class LoopbackBridge: ObservableObject {
     main{margin:0 auto;padding:8px;display:grid;gap:0}#stage{display:grid;place-items:center;min-height:calc(100dvh - 70px);background:#e7e7eb;border:1px solid #d0d1d5;border-radius:5px;padding:8px;overflow:auto;position:relative}
     #window{position:relative;max-width:100%;line-height:0;display:inline-block}#frame{display:block;max-width:100%;max-height:calc(100dvh - 84px);width:auto;height:auto;user-select:none;cursor:default}#frame[hidden],#overlay[hidden]{display:none}
     #overlay{position:absolute;inset:0;pointer-events:none}.element{position:absolute;border:1px solid #228de3;background:#2084d312;overflow:hidden;color:#1372b8;font:10px/12px system-ui}.element span{position:absolute;left:0;top:0;padding:1px 2px;background:#e6f5ff;white-space:nowrap}
-    #connectSession{width:min(420px,100%);padding:18px;border:1px solid #d0d1d5;border-radius:8px;background:white}#connectSession[hidden]{display:none}#connectSession label{font-size:14px;font-weight:600}#connectSession p{font-size:12px;color:#686b72;line-height:1.4}#sessionLink{width:100%;margin:8px 0}#connectStatus{min-height:1em;color:#805800}#empty{color:#686b72;font-size:13px}#actionStatus{font-size:12px;color:#805800;margin:6px 0 0}#actionStatus:empty{display:none}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-    @media(prefers-color-scheme:dark){:root{background:#161719;color:#e5e6e9}header,.popover{background:#212225;border-color:#383a40}#empty{color:#b4b6bd}#connectSession{background:#212225;border-color:#383a40}#connectSession p{color:#b4b6bd}#connectStatus{color:#edc46b}#actionStatus{color:#edc46b}#stage{background:#1d1e20;border-color:#383a40}input,button,summary{background:#27282c;border-color:#45474d}.element span{background:#18374c;color:#bde3ff}}
+    #empty{color:#686b72;font-size:13px}#actionStatus{font-size:12px;color:#805800;margin:6px 0 0}#actionStatus:empty{display:none}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+    @media(prefers-color-scheme:dark){:root{background:#161719;color:#e5e6e9}header,.popover{background:#212225;border-color:#383a40}#empty{color:#b4b6bd}#actionStatus{color:#edc46b}#stage{background:#1d1e20;border-color:#383a40}input,button,summary{background:#27282c;border-color:#45474d}.element span{background:#18374c;color:#bde3ff}}
     @media(max-width:640px){header{gap:8px;padding:8px}.toolbar{margin-left:0;gap:6px}.status{margin-left:auto}#stage{min-height:calc(100dvh - 110px)}#frame{max-height:calc(100dvh - 124px)}main{padding:5px}}
     """#
     private static let javascript = #"""
     (()=>{'use strict';
     const $=id=>document.getElementById(id), status=$('status'), indicator=$('indicator'), frame=$('frame'), overlay=$('overlay'), stage=$('stage'), empty=$('empty'), actionStatus=$('actionStatus');
-    const fragment=location.hash.slice(1); history.replaceState(null,'',location.pathname);
-    // A browser opened from Porthole can use its fragment as before. Embedded
-    // design previews instead navigate directly to this exact token-free origin.
-    // The masked form authenticates in memory without adding the secret to history.
-    const form=$('connectSession'),field=$('sessionLink'),connectStatus=$('connectStatus');
-    let started=false;
-    function begin(token){if(started||!/^[0-9a-f]{64}$/.test(token))return;started=true;field.value='';form.hidden=true;empty.hidden=false;
+    const fragment=location.hash.slice(1);history.replaceState(null,'',location.pathname);
+    // Bearer stays only in memory. A rotated one-use grant is scoped by the
+    // browser to this exact origin and tab, allowing ordinary reloads without
+    // cookies, persistent bearer storage, or a manual copy/paste flow.
+    const ticketKey='porthole-reconnect-v1';
+    const validSecret=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+    const readTicket=()=>{try{return sessionStorage.getItem(ticketKey)||'';}catch{return '';}};
+    const clearTicket=()=>{try{sessionStorage.removeItem(ticketKey);}catch{}};
+    const saveTicket=value=>{if(!validSecret(value))return;try{sessionStorage.setItem(ticketKey,value);}catch{}};
+    let started=false,replaceAuthorization=null;
+    function disconnected(){status.textContent='Not connected';empty.hidden=false;empty.textContent='Open the preview from Porthole.';$('resize').disabled=true;$('send').disabled=true;}
+    function begin(token){if(!validSecret(token))return;if(started){replaceAuthorization?.(token);return;}started=true;empty.hidden=false;
     const auth={'Authorization':'Bearer '+token}; let live=false, halted=false, currentURL=null, pollCount=0, busy=false, inputEpoch=0, overlayGeneration=0, queuedScroll=null;const inputQueue=[];
     const mark=(connected,message)=>{live=connected;indicator.classList.toggle('live',connected);status.textContent=message;$('resize').disabled=!connected;$('send').disabled=!connected;};
     const clear=()=>{inputEpoch++; overlayGeneration++;queuedScroll=null;for(const item of inputQueue.splice(0))item.resolve(false);frame.hidden=true;frame.removeAttribute('src');overlay.replaceChildren();overlay.hidden=true;empty.hidden=false;empty.textContent='No frame available.';if(currentURL){URL.revokeObjectURL(currentURL);currentURL=null;}};
     const request=(path,options={})=>fetch(path,{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(7000),...options,headers:{...auth,...(options.headers||{})}});
+    let nextRenew=Date.now()+120000, renewalInProgress=false;
+    async function renew(){if(renewalInProgress||Date.now()<nextRenew||halted)return;renewalInProgress=true;nextRenew=Date.now()+120000;try{const response=await request('/renew',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({previous:readTicket()})});if(response.ok){const result=await response.json();if(validSecret(result.reconnect))saveTicket(result.reconnect);}else if(response.status===401||response.status===403){clearTicket();}}catch{}finally{renewalInProgress=false;}}
+    replaceAuthorization=next=>{auth.Authorization='Bearer '+next;if(halted){halted=false;clear();mark(false,'Connecting…');void poll();}};
     const coordinates=e=>{const r=frame.getBoundingClientRect();if(frame.hidden||!r.width||!r.height)return null;let x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;};
     function send(action){if(!live||halted)return Promise.resolve(false);if(inputQueue.length>=32){actionStatus.textContent='Input queue is full; pause briefly.';return Promise.resolve(false);}return new Promise(resolve=>{inputQueue.push({action,resolve,epoch:inputEpoch});void pump();});}
-    async function pump(){if(busy||!live||halted)return;const item=inputQueue.shift();if(!item)return;if(item.epoch!==inputEpoch){item.resolve(false);void pump();return;}busy=true;try{const result=await request('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item.action)});if(result.status===401||result.status===403){halted=true;clear();mark(false,'Session ended');item.resolve(false);}else if(!result.ok){actionStatus.textContent='This input is unavailable.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}else{if(item.epoch===inputEpoch)actionStatus.textContent='';item.resolve(item.epoch===inputEpoch);}}catch{actionStatus.textContent='Input unavailable.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}finally{busy=false;void pump();}}
+    async function pump(){if(busy||!live||halted)return;const item=inputQueue.shift();if(!item)return;if(item.epoch!==inputEpoch){item.resolve(false);void pump();return;}busy=true;try{const result=await request('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item.action)});if(result.status===401||result.status===403){halted=true;clearTicket();clear();mark(false,'Session ended');empty.textContent='Open the preview from Porthole.';item.resolve(false);}else if(!result.ok){actionStatus.textContent='Input not confirmed. Check preview.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}else{if(item.epoch===inputEpoch)actionStatus.textContent='';item.resolve(item.epoch===inputEpoch);}}catch{actionStatus.textContent='Input unavailable.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}finally{busy=false;void pump();}}
     async function updateOverlay(){const generation=++overlayGeneration;if(!$('overlayToggle').checked||!live){overlay.hidden=true;overlay.replaceChildren();return;}try{const response=await request('/state');if(!response.ok||generation!==overlayGeneration||!live)return;const data=await response.json();if(generation!==overlayGeneration||!live)return;const nodes=document.createDocumentFragment();for(const e of Array.isArray(data.elements)?data.elements.slice(0,400):[]){if(!e||!['x','y','width','height'].every(k=>Number.isFinite(e[k])&&e[k]>=0&&e[k]<=1))continue;const div=document.createElement('div');div.className='element';div.dataset.axRole=String(e.role||'');div.style.left=(e.x*100)+'%';div.style.top=(e.y*100)+'%';div.style.width=(e.width*100)+'%';div.style.height=(e.height*100)+'%';const label=document.createElement('span');label.textContent=String(e.role||'');div.appendChild(label);nodes.appendChild(div);}overlay.replaceChildren(nodes);overlay.hidden=false;}catch{overlay.hidden=true;}}
-    async function poll(){if(halted)return;if(document.visibilityState==='hidden'){setTimeout(poll,750);return;}try{const response=await request('/frame');if(response.status===401||response.status===403){halted=true;clear();mark(false,'Session ended');return;}if(!response.ok){clear();empty.textContent='Waiting for the selected window. Check Porthole for its status.';mark(false,'Waiting for window');setTimeout(poll,1000);return;}const jpeg=await response.blob();if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');setTimeout(poll,750);return;}if(jpeg.size>8388608||jpeg.type!=='image/jpeg')throw Error('Invalid frame');const url=URL.createObjectURL(jpeg);const prior=currentURL;currentURL=url;frame.src=url;frame.hidden=false;empty.hidden=true;mark(true,'Live · localhost');if(prior)URL.revokeObjectURL(prior);if(++pollCount%5===1&&$('overlayToggle').checked)await updateOverlay();setTimeout(poll,180);}catch{clear();mark(false,'Disconnected');setTimeout(poll,750);}}
+    async function poll(){if(halted)return;void renew();if(document.visibilityState==='hidden'){setTimeout(poll,750);return;}try{const response=await request('/frame');if(response.status===401||response.status===403){halted=true;clearTicket();clear();mark(false,'Session ended');empty.textContent='Open the preview from Porthole.';return;}if(!response.ok){clear();empty.textContent='Waiting for the selected window. Check Porthole for its status.';mark(false,'Waiting for window');setTimeout(poll,1000);return;}const jpeg=await response.blob();if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');setTimeout(poll,750);return;}if(jpeg.size>8388608||jpeg.type!=='image/jpeg')throw Error('Invalid frame');const url=URL.createObjectURL(jpeg);const prior=currentURL;currentURL=url;frame.src=url;frame.hidden=false;empty.hidden=true;mark(true,'Live · localhost');if(prior)URL.revokeObjectURL(prior);if(++pollCount%5===1&&$('overlayToggle').checked)await updateOverlay();setTimeout(poll,180);}catch{clear();mark(false,'Disconnected');setTimeout(poll,750);}}
     frame.addEventListener('click',e=>{if(e.button!==0)return;const p=coordinates(e);if(p&&live){stage.focus({preventScroll:true});void send({type:'click',...p});}});
     stage.addEventListener('keydown',e=>{if(!live||e.isComposing||e.metaKey||e.ctrlKey||e.altKey||e.target!==stage)return;const allowed=['Backspace','Delete','Enter','Tab','Escape','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'];if(allowed.includes(e.key)){if(e.key==='Escape'){stage.blur();return;}if(e.key==='Tab'&&e.shiftKey){return;}e.preventDefault();void send({type:'key',key:e.key});}else if([...e.key].length===1){e.preventDefault();void send({type:'text',text:e.key});}});
     frame.addEventListener('wheel',e=>{if(!live||document.activeElement!==stage)return;const p=coordinates(e);if(!p)return;e.preventDefault();const cap=n=>Math.max(-240,Math.min(240,Math.round(n)));queuedScroll={type:'scroll',...p,dx:cap((queuedScroll?.dx||0)+e.deltaX),dy:cap((queuedScroll?.dy||0)+e.deltaY)};},{passive:false});
@@ -458,9 +577,14 @@ final class LoopbackBridge: ObservableObject {
     $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();$('send').click();}});
     frame.addEventListener('error',()=>{clear();mark(false,'Frame unavailable');});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');}});window.addEventListener('pagehide',()=>{halted=true;clear();});
     mark(false,'Connecting…');void poll();}
-    if(/^[0-9a-f]{64}$/.test(fragment)){begin(fragment);return;}
-    status.textContent='Session link required'; empty.hidden=true; form.hidden=false; $('resize').disabled=true; $('send').disabled=true;
-    form.addEventListener('submit',event=>{event.preventDefault();if(started)return;let address;const pasted=field.value.trim();field.value='';try{address=new URL(pasted);}catch{}if(!address||address.origin!==location.origin||address.protocol!=='http:'||address.hostname!=='127.0.0.1'||address.username||address.password||address.pathname!=='/'||address.search||!/^#[a-f0-9]{64}$/.test(address.hash)){connectStatus.textContent='Paste the current link for this Porthole session.';return;}connectStatus.textContent='';begin(address.hash.slice(1));});
+    async function exchangeCredential(path,code){
+        if(!validSecret(code)){if(!started)disconnected();return;}
+        if(!started){status.textContent='Connecting…';$('resize').disabled=true;$('send').disabled=true;}
+        try{const response=await fetch(path,{method:'POST',cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(7000),headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});if(!response.ok)throw Error();const body=await response.json();if(!validSecret(body.token)||!validSecret(body.reconnect))throw Error();saveTicket(body.reconnect);begin(body.token);}catch{if(!started){clearTicket();disconnected();}}
+    }
+    function connectBootstrap(value){if(/^connect-[0-9a-f]{64}$/.test(value))void exchangeCredential('/bootstrap',value.slice(8));}
+    window.addEventListener('hashchange',()=>{const value=location.hash.slice(1);history.replaceState(null,'',location.pathname);connectBootstrap(value);});
+    if(/^connect-[0-9a-f]{64}$/.test(fragment)){connectBootstrap(fragment);}else{const ticket=readTicket();clearTicket();if(validSecret(ticket))void exchangeCredential('/resume',ticket);else disconnected();}
     })();
     """#
 }

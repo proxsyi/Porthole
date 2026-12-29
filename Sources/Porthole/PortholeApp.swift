@@ -151,24 +151,45 @@ struct PortholeView: View {
             if let native {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     if let reason = native.lastFailure {
-                        Label(reason, systemImage: "exclamationmark.shield")
-                            .font(.caption).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Label(reason, systemImage: "exclamationmark.shield")
+                                .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if native.isRecovering {
+                                Button("Show selected app") {
+                                    do { try native.showApprovedApp() }
+                                    catch { self.error = error.localizedDescription }
+                                }.help("Reveal only the existing development app; capture resumes after verification.")
+                            }
+                        }
                     }
                 }
             }
             Divider()
             HStack {
-                Button("Open preview", systemImage: "arrow.up.right.square") { NSWorkspace.shared.open(url) }
-                    .buttonStyle(.borderedProminent)
-                Button("Copy link", systemImage: "doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                if let installation, GuiLauncher.adapter(for: installation) != nil {
+                    Button("Open in Gui", systemImage: "arrow.up.right.square") {
+                        do { try GuiLauncher.open(project: installation, bridge: bridge); error = "" }
+                        catch { self.error = error.localizedDescription }
+                    }.buttonStyle(.borderedProminent)
+                    Button("Browser", systemImage: "safari") { openInBrowser() }
+                        .help("Open an authenticated preview directly in your browser.")
+                } else {
+                    Button("Open in browser", systemImage: "arrow.up.right.square") { openInBrowser() }
+                        .buttonStyle(.borderedProminent)
                 }
                 Spacer()
                 Button("Stop", role: .destructive) { Task { await stop() } }
             }
         }
+    }
+
+    private func openInBrowser() {
+        do {
+            let address = try bridge.makeGuiBootstrapURL()
+            guard NSWorkspace.shared.open(address) else { bridge.revokeGuiBootstrap(); throw ToolError("Could not open the browser.") }
+            error = ""
+        } catch { self.error = error.localizedDescription }
     }
 
     private var updateMenu: some View {
@@ -304,7 +325,11 @@ struct PortholeApp: App {
                 do {
                     try await bridge.start(handler: { try await fixture.perform($0) }, frame: { fixture.frame() })
                     guard let url = bridge.url else { throw ToolError("Fixture server did not start.") }
-                    try Data(url.absoluteString.utf8).write(to: output, options: .atomic)
+                    let bootstrap = try bridge.makeGuiBootstrapURL()
+                    guard let harnessToken = bridge.fixtureAuthorizationForTest() else { throw ToolError("Fixture authorization missing.") }
+                    // These are disposable synthetic fixture secrets, stored only
+                    // in the test harness's 0700 temporary directory.
+                    try Data((url.absoluteString + "\n" + bootstrap.absoluteString + "\n" + harnessToken).utf8).write(to: output, options: .atomic)
                     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
                 } catch {
                     FileHandle.standardError.write(Data("Fixture server failed.\n".utf8))

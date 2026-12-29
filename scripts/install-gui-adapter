@@ -47,7 +47,7 @@ def main():
         finally:
             if os.path.exists(temporary): os.unlink(temporary)
     print(f'Local Gui adapter installed: {adapter}')
-    print('Open that folder in Gui; use your active localhost session link only in the preview.')
+    print('Open that folder in Gui once, then use Open in Gui in Porthole to connect automatically.')
 
 if __name__ == '__main__':
     try: main()

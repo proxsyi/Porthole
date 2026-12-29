@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache="${PORTHOLE_BUILD_ROOT:-$HOME/Library/Caches/Porthole}"
+binary="$cache/Porthole.app/Contents/MacOS/Porthole"
+[[ -x "$binary" ]] || { echo "Build Porthole first." >&2; exit 1; }
+tmp="$(mktemp -d "$cache/idle-check.XXXXXX")"
+chmod 700 "$tmp"
+"$binary" --fixture-server "$tmp/ready" >"$tmp/native.log" 2>&1 & native=$!
+trap 'kill "$native" 2>/dev/null || true; wait "$native" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+for _ in {1..120}; do [[ -s "$tmp/ready" ]] && break; sleep .1; done
+[[ -s "$tmp/ready" ]] || { echo "Isolated fixture did not start." >&2; exit 1; }
+node scripts/check-idle.mjs "$tmp/ready"

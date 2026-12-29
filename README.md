@@ -54,23 +54,15 @@ Gui supports plain HTML project folders. For a native project, after installing 
 ./scripts/install-gui-adapter --project /path/to/native/project
 ```
 
-1. Open the resulting `.porthole/gui` folder in Gui and approve only that local project. No dependencies or production build are required.
-2. Start the approved development window in Porthole. Check that the window is visible on the same desktop, and note the localhost port shown by Porthole.
-3. Connect Gui directly to the **token-free** address `http://127.0.0.1:<port>/` using its already-running app setting. Alternatively, the bundled [Gui CLI](https://usegui.com/docs) accepts the address and adapter folder:
+1. Open the resulting `.porthole/gui` folder in Gui once and approve that local project. No dependencies or production build are required.
+2. Start the exact development window in Porthole, then click **Open in Gui**. Porthole launches the official installed Gui app with the trusted local adapter, and connects automatically. Use **Browser** to open the same native preview in your browser; no copied link or paste form is needed.
+3. When the page shows **Live · localhost**, interact with the approved native window. Refreshing the same tab rotates its short-lived reconnect grant. A fresh tab or expired grant requires clicking Open in Gui/browser again. Stop Porthole when finished to revoke all access.
 
-   ```sh
-   gui --url http://127.0.0.1:<port>/ /path/to/native/project/.porthole/gui
-   ```
-
-   If the `gui` command is not installed, use `Gui.app/Contents/Resources/bin/gui` directly (for example, inside `/Applications` or `~/Applications`).
-4. In Porthole, click **Copy link**. Paste that link only into the masked connection form on the Porthole page inside Gui; never into Gui’s app address, CLI arguments, source files or agent messages. The same-origin form erases the input and uses the session token in memory. Direct navigation avoids cross-origin requests; Porthole does not relax its Host, Origin, Fetch Metadata or CSP checks.
-5. When the page shows **Live · localhost**, interact with the approved native window. Stop Porthole when finished to revoke its session.
-
-The adapter is Git-ignored, has no dependencies, and does not recreate the app. The actual native source remains two directories above it. Pixel selections are visual references, not native SwiftUI source mappings; Gui’s project snapshot/undo is not a substitute for native source version control. Some controls may be display-only or require the native target to be frontmost. If the window is not discovered, bring that exact development app onto the current desktop or reopen its local development build.
+Porthole checks the installed Gui signing identity and launches its bundled command with a single-use 30-second bootstrap. The reusable bearer stays in browser memory; an origin/tab-scoped, five-minute rotating reconnect grant can survive a reload. Neither is committed, embedded in project files or sent to another host. Host, Origin, Fetch Metadata and CSP checks remain unchanged. The adapter is Git-ignored and does not recreate the app. Its actual native source remains two directories above it. Gui selections reference pixels, not native SwiftUI source mappings; use normal source version control. Porthole streams only the selected desktop-independent window, including when it is obscured by Gui. A hidden, minimized, unavailable or unsafe window clears the preview; capture resumes only after the same pinned window is verified again. Use **Show selected app** if needed. No automatic focus changes or raw input into another Space.
 
 ## Features
 
-- **Native preview:** Live frames from the selected window, without a parallel web implementation.
+- **Native preview:** Live ScreenCaptureKit window stream, without a parallel web implementation.
 - **Interactive controls:** Click, text entry, scroll and resize where the native target supports them.
 - **Accessibility overlay:** Inspect control regions and roles in the browser.
 - **Local by design:** An authenticated loopback-only session, explicitly started and stopped.
@@ -95,8 +87,9 @@ Porthole is for **sanitized development windows**, not production accounts, priv
 ```sh
 ./scripts/build-preview
 ./scripts/check-fixture
+./scripts/check-idle
 ```
 
-The isolated Chrome + native SwiftUI fixture check verifies pixels, overlays, interaction, resizing, scrolling, request validation and session revocation. It does not access a real user app. The local build is development-signed, not notarized.
+The isolated Chrome + native SwiftUI fixture check verifies pixels, overlays, interaction, resizing, scrolling, request validation and session revocation. The 185-second native HTTP check verifies ongoing frames, reconnect renewal and replay rejection, and native input after idle. Neither accesses a real user app. The local build is development-signed, not notarized.
 
 Made by [@proxsyi](https://github.com/proxsyi). Licensed under [MIT](LICENSE).

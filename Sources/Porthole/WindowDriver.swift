@@ -21,7 +21,7 @@ struct WindowCandidate: Identifiable, Hashable, Sendable {
 enum WindowDriverError: LocalizedError {
     case permission, invalidTarget, invalidWindow, notFocused, invalidAction, unavailable
     case unsafeWindow(String)
-    case windowNotVisible, windowTransition, inspectionTimeout(Int)
+    case windowNotVisible, windowTransition, windowTransitionReason(String), inspectionTimeout(Int), accessibilityUnavailable
     case windowIdentityMismatch(String)
     var errorDescription: String? {
         switch self {
@@ -32,10 +32,12 @@ enum WindowDriverError: LocalizedError {
         case .notFocused: "Input requires the selected native window. Unsupported background actions require the target already be frontmost; Porthole never activates it."
         case .invalidAction: "The requested input is outside the permitted native-window action set."
         case .unavailable: "The selected window could not be captured."
-        case .windowNotVisible: "Preview paused. Return the same selected window to the current desktop; it will resume after verification."
+        case .windowNotVisible: "Preview paused. Show or restore the selected window; it will resume after verification."
         case .windowTransition: "Preview paused while the selected window becomes available."
+        case .windowTransitionReason(let reason): "Preview paused: \(reason). Retrying."
         case .windowIdentityMismatch(let reason): "Preview blocked: \(reason). Stop and select the development window again."
         case .inspectionTimeout(let count): "Preview paused: accessibility inspection timed out (\(count) nodes). Retrying safely."
+        case .accessibilityUnavailable: "Preview paused while the selected app updates its accessibility tree. Retrying safely."
         }
     }
 }
@@ -52,7 +54,7 @@ struct WindowRecoveryState {
     mutating func pause(for failure: Error) -> Bool {
         guard let failure = failure as? WindowDriverError else { return false }
         switch failure {
-        case .windowNotVisible, .windowTransition, .inspectionTimeout:
+        case .windowNotVisible, .windowTransition, .windowTransitionReason, .inspectionTimeout, .accessibilityUnavailable:
             epoch = UUID()
             attempts = min(3, attempts + 1)
             return true
@@ -92,6 +94,7 @@ struct WindowRecoveryState {
         let rect: CGRect
         let time: ContinuousClock.Instant
         let capturedAt: ContinuousClock.Instant
+        let frameEpoch: UUID
     }
 
     // AX handles are opaque immutable references. All complete inspections run
@@ -105,6 +108,8 @@ struct WindowRecoveryState {
     private var approvedAXWindow: AXUIElement?
     private var generation = UUID()
     private var filter: SCContentFilter?
+    private var windowCapture: WindowCapture?
+    private var selectedTextControl: AXUIElement?
     private var captureTask: Task<Void, Never>?
     private var snapshot: Snapshot?
     private var recovery = WindowRecoveryState()
@@ -154,12 +159,12 @@ struct WindowRecoveryState {
         try Self.verifyProcess(candidate)
         guard Self.hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
         let intent = generation
-        let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         guard generation == intent, !Task.isCancelled else { throw CancellationError() }
         let matched = shareable.windows.filter {
             $0.windowID == candidate.windowID && $0.owningApplication?.processID == candidate.pid &&
             $0.owningApplication?.bundleIdentifier == candidate.bundleIdentifier &&
-            $0.windowLayer == 0 && $0.isOnScreen
+            $0.windowLayer == 0
         }
         guard matched.count == 1, let selected = matched.first else { throw WindowDriverError.invalidWindow }
         let initial = try await inspectAsync(candidate)
@@ -182,15 +187,34 @@ struct WindowRecoveryState {
         }
     }
 
+    /// A user may explicitly reveal the existing approved development app.
+    /// No automatic capture retry changes focus or moves any app/Space.
+    func showApprovedApp() throws {
+        guard isRecovering, let approved, let approvedAXWindow else { throw WindowDriverError.invalidWindow }
+        try Self.verifyProcess(approved)
+        guard Self.hasPermissions(target: approved.bundleIdentifier) else { throw WindowDriverError.permission }
+        guard let app = NSRunningApplication(processIdentifier: approved.pid), !app.isTerminated else {
+            throw WindowDriverError.invalidTarget
+        }
+        if app.isHidden { _ = app.unhide() }
+        // User-initiated only. Scope is the existing pinned app/window; never
+        // launch a replacement process or mutate Stage Manager/Space settings.
+        _ = app.activate(options: [])
+        _ = AXUIElementPerformAction(approvedAXWindow, kAXRaiseAction as CFString)
+    }
+
     func stop() async {
         generation = UUID()
         captureTask?.cancel()
         captureTask = nil
         approved = nil
         approvedAXWindow = nil
+        selectedTextControl = nil
         filter = nil
+        windowCapture?.stop(); windowCapture = nil
         snapshot = nil
         inputInProgress = false
+        selectedTextControl = nil
         recovery = WindowRecoveryState()
         lastFailure = nil
     }
@@ -202,7 +226,9 @@ struct WindowRecoveryState {
         captureTask = nil
         approved = nil
         approvedAXWindow = nil
+        selectedTextControl = nil
         filter = nil
+        windowCapture?.stop(); windowCapture = nil
         snapshot = nil
         recovery = WindowRecoveryState()
         lastFailure = (error as? WindowDriverError)?.errorDescription ?? WindowDriverError.unavailable.errorDescription
@@ -214,7 +240,9 @@ struct WindowRecoveryState {
         // same exact window again from fresh ScreenCaptureKit content.
         guard approved != nil, recovery.pause(for: error) else { block(error); return }
         snapshot = nil
+        selectedTextControl = nil
         filter = nil
+        windowCapture?.stop(); windowCapture = nil
         lastFailure = (error as? WindowDriverError)?.errorDescription
     }
 
@@ -234,7 +262,7 @@ struct WindowRecoveryState {
     }
 
     func frame() -> BridgeFrame? {
-        guard !inputInProgress, let approved, let snapshot,
+        guard !inputInProgress, let approved, let snapshot, windowCapture?.hasFreshFrame(epoch: snapshot.frameEpoch) == true,
               snapshot.time.duration(to: .now) < .seconds(2),
               snapshot.capturedAt.duration(to: .now) < .seconds(5) else { return nil }
         do {
@@ -242,6 +270,8 @@ struct WindowRecoveryState {
             // Do not repeat the full scan for separate GET /frame and /state requests.
             // Revocation, process/window identity or geometry change still blocks every delivery.
             let current = try Self.verifiedGeometry(approved)
+            guard let approvedAXWindow else { throw WindowDriverError.windowTransition }
+            try Self.ensureNotMinimized(approvedAXWindow)
             guard Self.sameRect(current.rect, snapshot.rect) else {
                 self.snapshot = nil
                 return nil
@@ -256,17 +286,17 @@ struct WindowRecoveryState {
     private func freshFilter(_ candidate: WindowCandidate) async throws -> SCContentFilter {
         _ = try Self.verifiedGeometry(candidate)
         let content: SCShareableContent
-        do { content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }
+        do { content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) }
         catch { _ = try Self.verifiedGeometry(candidate); throw error }
         _ = try Self.verifiedGeometry(candidate)
         let matches = content.windows.filter {
             $0.windowID == candidate.windowID && $0.owningApplication?.processID == candidate.pid &&
             $0.owningApplication?.bundleIdentifier == candidate.bundleIdentifier &&
-            $0.windowLayer == 0 && $0.isOnScreen
+            $0.windowLayer == 0
         }
         // An exact CG window that is temporarily missing from SCK is not a
         // replacement target. Retry only that same ID; ambiguity is fatal.
-        guard !matches.isEmpty else { throw WindowDriverError.windowTransition }
+        guard !matches.isEmpty else { throw WindowDriverError.windowTransitionReason("exact window unavailable to ScreenCaptureKit") }
         guard matches.count == 1, let window = matches.first else { throw WindowDriverError.windowIdentityMismatch("multiple matching ScreenCaptureKit windows") }
         return SCContentFilter(desktopIndependentWindow: window)
     }
@@ -275,8 +305,8 @@ struct WindowRecoveryState {
         guard generation == token, !inputInProgress, let approved else { return }
         let proofEpoch = recovery.epoch
         do {
-            // While off desktop, the inexpensive geometry/identity check prevents
-            // both AX scans and screen capture. Backoff is bounded and cancellable.
+            // Exact geometry/identity and deliberate hidden-app checks precede
+            // capture, including when Gui obscures the selected window.
             _ = try Self.verifiedGeometry(approved)
             let currentFilter: SCContentFilter
             if let filter { currentFilter = filter }
@@ -298,6 +328,8 @@ struct WindowRecoveryState {
             config.width = max(1, Int((first.rect.width * scale).rounded()))
             config.height = max(1, Int((first.rect.height * scale).rounded()))
             config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
+            config.queueDepth = 3
             config.showsCursor = false
             config.capturesAudio = false
             config.captureMicrophone = false
@@ -306,21 +338,32 @@ struct WindowRecoveryState {
             config.includeChildWindows = false
             config.scalesToFit = true
             config.preservesAspectRatio = true
-            let image: CGImage
-            do { image = try await SCScreenshotManager.captureImage(contentFilter: currentFilter, configuration: config) }
-            catch {
-                // If the original window moved off desktop during SCK capture,
-                // distinguish that verified transient condition. Other SCK failures
-                // remain fail-closed, not silently reclassified for retry.
-                _ = try Self.verifiedGeometry(approved)
-                throw error
+            // Use a real window-scoped stream; unlike repeated screenshot
+            // requests it naturally supports occlusion and display transitions.
+            let capture: WindowCapture
+            if let existing = windowCapture, existing.width == config.width, existing.height == config.height {
+                capture = existing
+            } else {
+                windowCapture?.stop(); windowCapture = nil
+                capture = try WindowCapture(filter: currentFilter, configuration: config)
+                windowCapture = capture
+                do { try await capture.start() }
+                catch {
+                    capture.stop()
+                    if !(try Self.verifiedGeometry(approved)).onScreen { throw WindowDriverError.windowTransitionReason("window stream unavailable offscreen") }
+                    throw error
+                }
+                guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled else { capture.stop(); return }
             }
-            let capturedAt = ContinuousClock.now
+            let frame = try await capture.frame(after: .now)
+            let image = frame.image
+            let capturedAt = frame.witnessedAt
             guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
             let second = try await inspectAsync(approved)
             guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
             try verifyPinnedWindow(second)
             guard Self.sameRect(first.rect, second.rect),
+                  capture.hasFreshFrame(epoch: frame.epoch),
                   image.width == config.width, image.height == config.height else {
                 snapshot = nil
                 return
@@ -339,7 +382,7 @@ struct WindowRecoveryState {
             guard Self.sameRect(current.rect, second.rect) else { snapshot = nil; return }
             snapshot = Snapshot(frame: BridgeFrame(jpeg: data as Data, width: image.width, height: image.height,
                                                    elements: second.elements),
-                                rect: second.rect, time: .now, capturedAt: capturedAt)
+                                rect: second.rect, time: .now, capturedAt: capturedAt, frameEpoch: frame.epoch)
             recovery.didVerify()
             lastFailure = nil
         } catch {
@@ -349,7 +392,7 @@ struct WindowRecoveryState {
     }
 
     func perform(_ action: BridgeAction) async throws {
-        guard !inputInProgress, let candidate = approved, let snapshot,
+        guard !inputInProgress, let candidate = approved, let snapshot, windowCapture?.hasFreshFrame(epoch: snapshot.frameEpoch) == true,
               snapshot.time.duration(to: .now) < .seconds(2),
               snapshot.capturedAt.duration(to: .now) < .seconds(5) else { throw WindowDriverError.invalidWindow }
         let intent = generation
@@ -362,6 +405,7 @@ struct WindowRecoveryState {
             guard generation == intent, recovery.epoch == proofEpoch, !Task.isCancelled else { throw CancellationError() }
             try verifyPinnedWindow(checked)
             let current = try Self.verifiedGeometry(candidate)
+            try Self.ensureNotMinimized(checked.window)
             guard Self.sameRect(current.rect, checked.rect) else { throw WindowDriverError.invalidWindow }
         } catch {
             if generation == intent, recovery.epoch == proofEpoch {
@@ -378,7 +422,8 @@ struct WindowRecoveryState {
         // Background input uses bounded Accessibility actions only. CGEvent
         // is never sent unless the target is already frontmost. No activation,
         // global pointer warp, or cross-window fallback is allowed.
-        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.pid
+        let onScreen = try Self.verifiedGeometry(candidate).onScreen
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.pid && onScreen
         guard let focused = try Self.attribute(checked.app, kAXFocusedWindowAttribute),
               let focusedWindow = Self.element(focused),
               CFEqual(focusedWindow, checked.window) else { throw WindowDriverError.notFocused }
@@ -408,10 +453,11 @@ struct WindowRecoveryState {
         case .click(let x, let y):
             let (p, hit) = try point(x, y)
             if !frontmost {
-                try Self.backgroundPress(hit, window: checked.window)
+                selectedTextControl = try Self.backgroundPress(hit, checked: checked)
                 snapshotInvalidation()
                 return
             }
+            selectedTextControl = nil
             // Process-targeted events only. Never CGEvent.post(tap:).
             guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left),
                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left) else {
@@ -426,9 +472,19 @@ struct WindowRecoveryState {
                   !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw WindowDriverError.invalidAction
             }
-            let focus = try Self.checkKeyboardFocus(checked)
+            let focus: AXUIElement
+            if !frontmost, let explicitField = selectedTextControl {
+                guard try Self.belongsToWindow(explicitField, checked.window) else { throw WindowDriverError.invalidAction }
+                try Self.verifyInputPath(explicitField, checked: checked)
+                guard let rect = try Self.geometry(explicitField), checked.rect.intersects(rect),
+                      !checked.blockedRects.contains(where: { $0.intersects(rect) }) else { throw WindowDriverError.invalidAction }
+                focus = explicitField
+            } else {
+                focus = try Self.checkKeyboardFocus(checked)
+            }
             if !frontmost {
-                // Insert/replace the ordinary focused field's selected text only.
+                // Insert/replace the explicitly selected ordinary field's text selection.
+                // This does not move global keyboard focus or activate the app.
                 // No field value is ever read or transmitted, including for typing.
                 guard let role = try Self.attribute(focus, kAXRoleAttribute) as? String,
                       ["AXTextField", "AXTextArea"].contains(role) else { throw WindowDriverError.invalidAction }
@@ -455,6 +511,7 @@ struct WindowRecoveryState {
             down.postToPid(candidate.pid)
             up.postToPid(candidate.pid)
         case .key(let value):
+            selectedTextControl = nil
             guard frontmost else { throw WindowDriverError.notFocused }
             _ = try Self.checkKeyboardFocus(checked)
             let keys: [String: CGKeyCode] = ["Backspace": 51, "Delete": 117, "Enter": 36, "Tab": 48,
@@ -470,6 +527,7 @@ struct WindowRecoveryState {
             down.postToPid(candidate.pid)
             up.postToPid(candidate.pid)
         case .scroll(let x, let y, let dx, let dy):
+            selectedTextControl = nil
             let (p, hit) = try point(x, y)
             guard (-1000...1000).contains(dx), (-1000...1000).contains(dy) else {
                 throw WindowDriverError.invalidAction
@@ -502,7 +560,7 @@ struct WindowRecoveryState {
         }
     }
 
-    private func snapshotInvalidation() { snapshot = nil }
+    private func snapshotInvalidation() { snapshot = nil; windowCapture?.invalidatePixels() }
 
     private static func checkKeyboardFocus(_ checked: CheckedWindow) throws -> AXUIElement {
         guard let value = try attribute(checked.app, kAXFocusedUIElementAttribute),
@@ -527,7 +585,8 @@ struct WindowRecoveryState {
         throw WindowDriverError.invalidAction
     }
 
-    private static func backgroundPress(_ item: AXUIElement, window: AXUIElement) throws {
+    private static func backgroundPress(_ item: AXUIElement, checked: CheckedWindow) throws -> AXUIElement? {
+        let window = checked.window
         // Only a hit-tested, known ordinary interactive item may receive AXPress.
         let roles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle", "AXTab"]
         var current = item
@@ -536,7 +595,17 @@ struct WindowRecoveryState {
                 throw WindowDriverError.invalidAction
             }
             try ensureNonSensitive(current)
-            if let role = try attribute(current, kAXRoleAttribute) as? String, roles.contains(role) {
+            let role = try attribute(current, kAXRoleAttribute) as? String
+            if let role, ["AXTextField", "AXTextArea"].contains(role) {
+                try verifyInputPath(current, checked: checked)
+                var settable = DarwinBoolean(false)
+                guard AXUIElementIsAttributeSettable(current, kAXSelectedTextAttribute as CFString, &settable) == .success,
+                      settable.boolValue else { throw WindowDriverError.invalidAction }
+                // A user click explicitly selected this exact safe field. Store
+                // its AX handle; writes revalidate it, never activate the app.
+                return current
+            }
+            if let role, roles.contains(role) {
                 // Window chrome must not be activated via generic AXPress.
                 let subrole = try attribute(current, kAXSubroleAttribute) as? String
                 if let subrole, ["AXCloseButton", "AXMinimizeButton", "AXZoomButton",
@@ -549,7 +618,7 @@ struct WindowRecoveryState {
                       AXUIElementPerformAction(current, kAXPressAction as CFString) == .success else {
                     throw WindowDriverError.invalidAction
                 }
-                return
+                return nil
             }
             guard let raw = try attribute(current, kAXParentAttribute), let parent = element(raw),
                   !CFEqual(current, parent) else { throw WindowDriverError.invalidAction }
@@ -570,12 +639,42 @@ struct WindowRecoveryState {
             try ensureNonSensitive(current)
             if let role = try attribute(current, kAXRoleAttribute) as? String, role == "AXScrollArea" {
                 let name = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
-                guard let raw = try attribute(current, name), let bar = element(raw),
-                      try belongsToWindow(bar, window),
-                      let barRole = try attribute(bar, kAXRoleAttribute) as? String, barRole == "AXScrollBar" else {
-                    throw WindowDriverError.invalidAction
+                let rawBar = try attribute(current, name)
+                let bar = rawBar.flatMap(element)
+                if let bar {
+                    guard try belongsToWindow(bar, window),
+                          let role = try attribute(bar, kAXRoleAttribute) as? String, role == "AXScrollBar" else {
+                        throw WindowDriverError.invalidAction
+                    }
+                    try ensureNonSensitive(bar)
+                    // Numeric viewport position is safe to read for this exact
+                    // verified scroll bar. Never read any editable text value.
+                    var settable = DarwinBoolean(false)
+                    if AXUIElementIsAttributeSettable(bar, kAXValueAttribute as CFString, &settable) == .success,
+                       settable.boolValue,
+                       let raw = try attribute(bar, kAXValueAttribute),
+                       CFGetTypeID(raw) == CFNumberGetTypeID(),
+                       let number = raw as? NSNumber, number.doubleValue.isFinite,
+                       (0...1).contains(number.doubleValue) {
+                        let before = number.doubleValue
+                        let increment = min(0.25, max(0.025, Double(abs(delta)) / 1200))
+                        let next = min(1, max(0, before + (delta > 0 ? increment : -increment)))
+                        if next == before { return }
+                        let status = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+                        guard status == .success else { throw WindowDriverError.invalidAction }
+                        return
+                    }
                 }
-                try ensureNonSensitive(bar)
+                // Native directional actions remain the fallback for scroll
+                // areas without a settable normalized scroll bar.
+                let direction = vertical ? (delta > 0 ? "AXScrollDown" : "AXScrollUp") : (delta > 0 ? "AXScrollRight" : "AXScrollLeft")
+                var scrollActions: CFArray?
+                if AXUIElementCopyActionNames(current, &scrollActions) == .success,
+                   let names = scrollActions as? [String], names.contains(direction) {
+                    guard AXUIElementPerformAction(current, direction as CFString) == .success else { throw WindowDriverError.invalidAction }
+                    return
+                }
+                guard let bar else { throw WindowDriverError.invalidAction }
                 let action = delta > 0 ? kAXIncrementAction : kAXDecrementAction
                 var actions: CFArray?
                 guard AXUIElementCopyActionNames(bar, &actions) == .success,
@@ -609,15 +708,28 @@ struct WindowRecoveryState {
         return false
     }
 
-    private nonisolated static func verifyProcess(_ candidate: WindowCandidate) throws {
+    @discardableResult
+    private nonisolated static func verifyProcess(_ candidate: WindowCandidate) throws -> NSRunningApplication {
         let (url, identifier) = try targetIdentity(candidate.bundleURL)
-        guard identifier == candidate.bundleIdentifier, url == candidate.bundleURL,
-              let process = NSRunningApplication(processIdentifier: candidate.pid),
-              !process.isTerminated, process.bundleIdentifier == candidate.bundleIdentifier,
-              process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == candidate.bundleURL,
-              process.launchDate == candidate.launchDate else {
-            throw WindowDriverError.invalidTarget
+        guard identifier == candidate.bundleIdentifier, url.path == candidate.bundleURL.path else {
+            throw WindowDriverError.windowIdentityMismatch("development bundle identity changed")
         }
+        // AppKit may temporarily omit a process record during Space changes.
+        // Retry only an unavailable record; present mismatched identity is fatal.
+        guard let process = NSRunningApplication(processIdentifier: candidate.pid) else {
+            throw WindowDriverError.windowTransitionReason("process identity temporarily unavailable")
+        }
+        guard !process.isTerminated else { throw WindowDriverError.windowIdentityMismatch("development process terminated") }
+        guard let actualIdentifier = process.bundleIdentifier,
+              let actualURL = process.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
+              let launched = process.launchDate else {
+            throw WindowDriverError.windowTransitionReason("process metadata temporarily unavailable")
+        }
+        guard actualIdentifier == candidate.bundleIdentifier, actualURL.path == candidate.bundleURL.path,
+              launched == candidate.launchDate else {
+            throw WindowDriverError.windowIdentityMismatch("development process identity changed")
+        }
+        return process
     }
 
     private nonisolated static func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -625,49 +737,61 @@ struct WindowRecoveryState {
         abs(a.width-b.width) <= 2 && abs(a.height-b.height) <= 2
     }
 
-    private nonisolated static func verifiedGeometry(_ candidate: WindowCandidate) throws -> (rect: CGRect, title: String) {
-        try verifyProcess(candidate)
+    private nonisolated static func verifiedGeometry(_ candidate: WindowCandidate) throws -> (rect: CGRect, title: String, onScreen: Bool) {
+        let process = try verifyProcess(candidate)
         guard hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
         // A missing exact window record during a Space transition is not a
         // new target. Reacquisition never guesses another ID or owner, and the
         // pinned AX window must still match before any future capture/input.
         guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, candidate.windowID) as? [[String: Any]],
-              !rows.isEmpty else { throw WindowDriverError.windowTransition }
+              !rows.isEmpty else { throw WindowDriverError.windowTransitionReason("exact Core Graphics window record unavailable") }
         guard rows.count == 1, let row = rows.first else { throw WindowDriverError.windowIdentityMismatch("ambiguous Core Graphics window records") }
         guard (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == candidate.windowID,
               (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == candidate.pid,
               (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else {
             throw WindowDriverError.windowIdentityMismatch("Core Graphics window owner, ID or layer changed")
         }
-        guard (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true else {
-            throw WindowDriverError.windowNotVisible
-        }
+        // Apple's desktop-independent filter supports occluded and offscreen
+        // windows. The on-screen bit is a raw input guard, not identity.
+        // Deliberately hidden apps are paused; never capture another window.
+        guard !process.isHidden else { throw WindowDriverError.windowNotVisible }
+        let onScreen = (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
         guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
               rect.width >= 120, rect.height >= 100,
-              let title = row[kCGWindowName as String] as? String, !title.isEmpty else { throw WindowDriverError.windowTransition }
+              let title = row[kCGWindowName as String] as? String, !title.isEmpty else { throw WindowDriverError.windowTransitionReason("native window title or geometry unavailable") }
         guard !sensitive(title) else { throw WindowDriverError.unsafeWindow("potentially sensitive window title") }
-        return (rect, title)
+        return (rect, title, onScreen)
+    }
+
+    private nonisolated static func ensureNotMinimized(_ window: AXUIElement) throws {
+        // Standard application windows advertise AXMinimized; fail closed when
+        // a nonstandard surface cannot confirm visibility independently.
+        guard let value = try attribute(window, kAXMinimizedAttribute),
+              CFGetTypeID(value) == CFBooleanGetTypeID(),
+              let minimized = value as? Bool else { throw WindowDriverError.windowTransitionReason("native minimize state unavailable") }
+        guard !minimized else { throw WindowDriverError.windowNotVisible }
     }
 
     private nonisolated static func check(_ candidate: WindowCandidate) throws -> CheckedWindow {
-        let (rect, title) = try verifiedGeometry(candidate)
+        let (rect, title, _) = try verifiedGeometry(candidate)
         let app = AXUIElementCreateApplication(candidate.pid)
         let timeoutResult = AXUIElementSetMessagingTimeout(app, 0.15)
         guard timeoutResult == .success else { throw WindowDriverError.unsafeWindow("AX messaging setup failed (\(timeoutResult.rawValue))") }
-        guard let rawList = try attribute(app, kAXWindowsAttribute) else { throw WindowDriverError.windowTransition }
+        guard let rawList = try attribute(app, kAXWindowsAttribute) else { throw WindowDriverError.windowTransitionReason("native accessibility window list unavailable") }
         guard let list = rawList as? [AXUIElement] else { throw WindowDriverError.unsafeWindow("malformed accessibility window list") }
         var matches: [AXUIElement] = []
         for window in list {
             guard let windowTitle = try attribute(window, kAXTitleAttribute) as? String,
                   let windowRect = try geometry(window) else {
                 // Refuse an uninspectable sibling rather than guessing.
-                throw WindowDriverError.windowTransition
+                throw WindowDriverError.windowTransitionReason("native sibling window metadata unavailable")
             }
             if windowTitle == title, sameRect(windowRect, rect) { matches.append(window) }
         }
-        guard !matches.isEmpty else { throw WindowDriverError.windowTransition }
+        guard !matches.isEmpty else { throw WindowDriverError.windowTransitionReason("native accessibility title or geometry not yet matched") }
         guard matches.count == 1, let window = matches.first else { throw WindowDriverError.windowIdentityMismatch("multiple matching accessibility windows") }
+        try ensureNotMinimized(window)
         let tree = try inspect(window, inside: rect)
         return CheckedWindow(app: app, window: window, rect: rect, elements: tree.elements,
                              blockedControls: tree.blockedControls, blockedRects: tree.blockedRects,
@@ -681,6 +805,7 @@ struct WindowRecoveryState {
         case .success: return result
         case .attributeUnsupported, .noValue: return nil
         case .apiDisabled: throw WindowDriverError.permission
+        case .cannotComplete, .invalidUIElement: throw WindowDriverError.accessibilityUnavailable
         default: throw WindowDriverError.unsafeWindow("AX \(name) request failed (\(status.rawValue))")
         }
     }
@@ -706,7 +831,8 @@ struct WindowRecoveryState {
     }
 
     // Read only accessibility metadata locally to screen for credential-related
-    // labels. Never read AXValue or transmit titles/labels/identifiers to the web.
+    // labels. Never read text AXValue or transmit titles/labels/identifiers to the web.
+    // The only AXValue read is a verified numeric scroll-bar position.
     private nonisolated static func sensitive(_ string: String) -> Bool {
         let value = string.lowercased()
         let indicators = ["password", "passcode", "passphrase", "credential", "secret", "private key",
@@ -749,17 +875,49 @@ struct WindowRecoveryState {
     enum DescriptionDisposition: Equatable { case trusted, displayOnly, reject }
 
     nonisolated static func unavailableDescriptionDisposition(_ values: [String: CFTypeRef], verifiedRoot: Bool) throws -> DescriptionDisposition {
+        try unavailableMetadataDisposition(values, missing: [kAXDescriptionAttribute], verifiedRoot: verifiedRoot)
+    }
+
+    nonisolated static func unavailableMetadataDisposition(_ values: [String: CFTypeRef], missing: Set<String>, verifiedRoot: Bool) throws -> DescriptionDisposition {
+        guard !missing.isEmpty, missing.isSubset(of: Set(safetyMetadataNames + [kAXSubroleAttribute])) else { return .reject }
         let role = try checkSafetyMetadata(values)
+        let labelledEditableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+        if labelledEditableRoles.contains(role) {
+            // An unavailable technical identifier/help does not erase a verified
+            // non-sensitive semantic label. Missing semantic role, subrole, title,
+            // placeholder, or description remains fail-closed for text entry.
+            let semanticNames = [kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", "AXLabel"]
+            let hasSemanticLabel = semanticNames.contains { name in (values[name] as? String).map { !$0.isEmpty } ?? false }
+            return missing.isSubset(of: ["AXIdentifier", kAXHelpAttribute]) && hasSemanticLabel ? .trusted : .reject
+        }
         guard passiveRoles.contains(role) || standardNonTextControls.contains(role) else { return .reject }
+        if missing.contains(kAXSubroleAttribute) {
+            // Subrole can identify a secure editable control. Never treat a
+            // failed text/unknown/window subrole as safe. Known structural nodes
+            // have fully inspected child lists; known non-text leaves are
+            // display only, not action targets, if subrole cannot be read.
+            let structural: Set<String> = ["AXGroup", "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXScrollArea",
+                "AXLayoutArea", "AXRadioGroup", "AXList", "AXRow", "AXColumn", "AXOutline", "AXTable"]
+            if structural.contains(role), (values[kAXChildrenAttribute] as? [AXUIElement]).map({ !$0.isEmpty }) == true,
+               missing == [kAXSubroleAttribute] { return .trusted }
+            if missing == [kAXSubroleAttribute], standardNonTextControls.contains(role) || ["AXStaticText", "AXImage", "AXSeparator"].contains(role) {
+                return .displayOnly
+            }
+            return .reject
+        }
         if role == "AXWindow" && !verifiedRoot { return .reject }
         // Other successfully queried, non-sensitive metadata must identify the
         // passive node. A structural unlabeled container can instead be proved by
         // its non-empty, completely inspected child list (checked by the caller).
-        let hasAlternateLabel = safetyMetadataNames.filter { $0 != kAXDescriptionAttribute }.contains { name in
+        let hasAlternateLabel = safetyMetadataNames.filter { !missing.contains($0) }.contains { name in
             (values[name] as? String).map { !$0.isEmpty } ?? false
         }
         if hasAlternateLabel { return .trusted }
         if standardNonTextControls.contains(role) { return .displayOnly }
+        // A failed technical ID/help on a passive decoration may be shown as
+        // display-only if geometry is independently proven. Do not excuse a
+        // missing semantic description/title on an otherwise unidentified leaf.
+        if ["AXStaticText", "AXImage", "AXSeparator"].contains(role), missing.isSubset(of: ["AXIdentifier", kAXHelpAttribute]) { return .displayOnly }
         let structuralRoles: Set<String> = ["AXGroup", "AXToolbar", "AXTabGroup", "AXSplitGroup", "AXScrollArea",
             "AXLayoutArea", "AXRadioGroup", "AXList", "AXRow", "AXColumn", "AXOutline", "AXTable"]
         return structuralRoles.contains(role) && (values[kAXChildrenAttribute] as? [AXUIElement]).map { !$0.isEmpty } == true ? .trusted : .reject
@@ -770,6 +928,7 @@ struct WindowRecoveryState {
         let status = AXUIElementCopyAttributeNames(item, &names)
         guard status == .success, let advertised = names as? [String] else {
             if status == .apiDisabled { throw WindowDriverError.permission }
+            if status == .cannotComplete || status == .invalidUIElement { throw WindowDriverError.accessibilityUnavailable }
             throw WindowDriverError.unsafeWindow("AX attribute discovery failed (\(status.rawValue))")
         }
         let requested = try advertisedInspectionNames(Set(advertised))
@@ -778,10 +937,11 @@ struct WindowRecoveryState {
                                                          AXCopyMultipleAttributeOptions(rawValue: 0), &result)
         guard read == .success, let result, CFArrayGetCount(result) == requested.count else {
             if read == .apiDisabled { throw WindowDriverError.permission }
+            if read == .cannotComplete || read == .invalidUIElement { throw WindowDriverError.accessibilityUnavailable }
             throw WindowDriverError.unsafeWindow("AX metadata batch failed (\(read.rawValue))")
         }
         var values: [String: CFTypeRef] = [:]
-        var unavailableDescription = false
+        var unavailableMetadata: Set<String> = []
         for (index, name) in requested.enumerated() {
             guard let value = CFArrayGetValueAtIndex(result, index) else {
                 throw WindowDriverError.unsafeWindow("AX metadata returned an invalid value")
@@ -798,9 +958,11 @@ struct WindowRecoveryState {
                     switch error {
                     case .attributeUnsupported, .noValue: continue
                     case .apiDisabled: throw WindowDriverError.permission
-                    case .failure where name == kAXDescriptionAttribute:
-                        // Retry the single optional getter once. Never mask generic
-                        // failures for any other metadata or an unknown/writable role.
+                    case .cannotComplete, .invalidUIElement: throw WindowDriverError.accessibilityUnavailable
+                    case .failure where safetyMetadataNames.contains(name) || name == kAXSubroleAttribute:
+                        // SwiftUI sometimes advertises an optional descriptor but
+                        // returns generic AX failure. Retry once, then classify the
+                        // missing metadata with independently available semantics.
                         var retryValue: CFTypeRef?
                         let retry = AXUIElementCopyAttributeValue(item, name as CFString, &retryValue)
                         switch retry {
@@ -808,8 +970,9 @@ struct WindowRecoveryState {
                             if let retryValue { values[name] = retryValue }
                         case .attributeUnsupported, .noValue: break
                         case .apiDisabled: throw WindowDriverError.permission
-                        case .failure: unavailableDescription = true
-                        default: throw WindowDriverError.unsafeWindow("AX advertised description retry failed (\(retry.rawValue))")
+                        case .cannotComplete, .invalidUIElement: throw WindowDriverError.accessibilityUnavailable
+                        case .failure: unavailableMetadata.insert(name)
+                        default: throw WindowDriverError.unsafeWindow("AX advertised \(name) retry failed (\(retry.rawValue))")
                         }
                         continue
                     default: throw WindowDriverError.unsafeWindow("AX advertised \(name) request failed (\(error.rawValue))")
@@ -819,14 +982,14 @@ struct WindowRecoveryState {
             values[name] = object
         }
         var permitsInput = true
-        if unavailableDescription {
-            switch try unavailableDescriptionDisposition(values, verifiedRoot: verifiedRoot) {
+        if !unavailableMetadata.isEmpty {
+            switch try unavailableMetadataDisposition(values, missing: unavailableMetadata, verifiedRoot: verifiedRoot) {
             case .trusted: break
             case .displayOnly: permitsInput = false
             case .reject:
                 let role = values[kAXRoleAttribute] as? String ?? "unknown"
                 let kind = passiveRoles.contains(role) || interactiveRoles.contains(role) ? role : "unknown role"
-                throw WindowDriverError.unsafeWindow("optional AX description unavailable for \(kind); insufficient independent metadata")
+                throw WindowDriverError.unsafeWindow("optional AX metadata unavailable for \(kind) (\(unavailableMetadata.sorted().joined(separator: ", "))); insufficient independent metadata")
             }
         }
         return MetadataSnapshot(values: values, permitsInput: permitsInput)

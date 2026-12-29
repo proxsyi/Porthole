@@ -22,6 +22,8 @@ import Testing
     let paused4 = state.pause(for: WindowDriverError.windowNotVisible)
     #expect(paused4)
     #expect(state.delay == .seconds(4))
+    let unavailable = state.pause(for: WindowDriverError.accessibilityUnavailable)
+    #expect(unavailable)
     let paused5 = state.pause(for: WindowDriverError.invalidTarget)
     #expect(!paused5)
     let paused6 = state.pause(for: WindowDriverError.invalidWindow)
