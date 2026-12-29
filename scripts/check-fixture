@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache="${PORTHOLE_BUILD_ROOT:-$HOME/Library/Caches/Porthole}"
+chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+binary="$cache/Porthole.app/Contents/MacOS/Porthole"
+[[ -x "$binary" && -x "$chrome" ]] || { echo "Build Porthole and have Chrome available for the isolated browser check." >&2; exit 1; }
+tmp="$(mktemp -d "$cache/fixture-check.XXXXXX")"
+chmod 700 "$tmp"
+"$binary" --fixture-server "$tmp/ready" >"$tmp/native.log" 2>&1 & native=$!
+"$chrome" --headless --disable-gpu --disable-background-networking --disable-sync --no-first-run --remote-debugging-port=0 --user-data-dir="$tmp/chrome" --window-size=1160,860 about:blank >"$tmp/chrome.log" 2>&1 & browser=$!
+trap 'kill "$native" "$browser" 2>/dev/null || true; rm -f "$tmp/ready" "$tmp"/{before,incremented,edited,final}.jpg; rm -rf "$tmp/chrome"' EXIT
+for _ in {1..120}; do [[ -s "$tmp/ready" && -s "$tmp/chrome/DevToolsActivePort" ]] && break; sleep .1; done
+[[ -s "$tmp/ready" && -s "$tmp/chrome/DevToolsActivePort" ]] || { echo "Isolated fixture/browser did not start." >&2; exit 1; }
+node scripts/check-fixture.mjs "$tmp" "$native"
+# Read the real native screenshots with local system Vision OCR, not mock UI data.
+cat > "$tmp/ocr.swift" <<'SWIFT'
+import AppKit
+import Vision
+for path in CommandLine.arguments.dropFirst() {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
+    let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "|") ?? ""
+    print(text)
+}
+SWIFT
+result="$(swift "$tmp/ocr.swift" "$tmp/before.jpg" "$tmp/incremented.jpg" "$tmp/edited.jpg" "$tmp/final.jpg")"
+# Exact sample content, not provider data.
+printf '%s\n' "$result"
+counter="$(printf '%s\n' "$result" | sed -n '2p')"
+edited="$(printf '%s\n' "$result" | sed -n '3p')"
+scrolled="$(printf '%s\n' "$result" | sed -n '4p')"
+if [[ "$counter" != *'|1|'* || "$edited" != *'PORTHOLE TEST'* || "$scrolled" != *'Fixture item 2'* || "$scrolled" == *'Fixture item 1|'* ]]; then
+    echo "Native OCR did not verify all expected fixture changes." >&2
+    exit 1
+fi
+rm -f "$tmp/ocr.swift"
+printf 'PASS: native OCR verified counter and text, scrolled fixture; synthetic screenshot: %s\n' "$tmp/fixture-browser.png"

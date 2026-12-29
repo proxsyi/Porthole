@@ -1,0 +1,441 @@
+import Foundation
+import Combine
+import Network
+import Security
+import CoreFoundation
+
+/// JPEG and accessibility geometry are ephemeral, never written to disk.
+struct BridgeFrame: Sendable {
+    let jpeg: Data
+    let width: Int
+    let height: Int
+    let elements: [BridgeElement]
+}
+
+/// Coordinates are normalized relative to the captured window, not the desktop.
+struct BridgeElement: Codable, Sendable {
+    let role: String
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+enum BridgeAction: Sendable {
+    case click(x: Double, y: Double)
+    case text(String)
+    case key(String)
+    case scroll(x: Double, y: Double, dx: Int, dy: Int)
+    case resize(width: Int, height: Int)
+}
+
+/// Loopback-only, single-session HTTP bridge. Browser input is restricted to a
+/// fixed action vocabulary; the native driver must independently authorize it.
+@MainActor
+final class LoopbackBridge: ObservableObject {
+    @Published private(set) var url: URL?
+    @Published private(set) var status = "Stopped"
+
+    private var listener: NWListener?
+    private var session: UUID?
+    private var token: String?
+    private var port: UInt16?
+    private var startContinuation: CheckedContinuation<Void, Error>?
+    private var startTimeout: Task<Void, Never>?
+    private var handler: (@MainActor (BridgeAction) async throws -> Void)?
+    private var frameProvider: (@MainActor () -> BridgeFrame?)?
+    private var inputInFlight = false
+    private var peers: [UUID: Peer] = [:]
+    private static let maxPeers = 24
+    private static let maxHeader = 8192
+    private static let maxBody = 8192
+    private static let maxFrame = 8 * 1024 * 1024
+
+    private final class Peer {
+        let connection: NWConnection
+        var buffer = Data()
+        var timeout: Task<Void, Never>?
+        var action: Task<Void, Never>?
+        var responding = false
+        init(_ connection: NWConnection) { self.connection = connection }
+    }
+
+    private enum Failure: LocalizedError {
+        case random, bind, stopped, timeout
+        var errorDescription: String? {
+            switch self {
+            case .random: "Could not create a secure local session token."
+            case .bind: "Could not start a loopback-only HTTP listener."
+            case .stopped: "The session stopped before startup completed."
+            case .timeout: "The local listener did not become ready."
+            }
+        }
+    }
+
+    func start(handler: @escaping @MainActor (BridgeAction) async throws -> Void,
+               frame: @escaping @MainActor () -> BridgeFrame?) async throws {
+        stop()
+        var random = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw Failure.random }
+        let value = random.map { String(format: "%02x", $0) }.joined()
+        let id = UUID()
+        let parameters = NWParameters.tcp
+        // Do not use an unrestricted listener and merely filter remote clients.
+        // The kernel must bind this socket to IPv4 loopback itself.
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.allowLocalEndpointReuse = false
+        let localListener: NWListener
+        do { localListener = try NWListener(using: parameters) }
+        catch { status = "Local listener failed"; throw Failure.bind }
+        self.listener = localListener
+        self.session = id
+        self.token = value
+        self.handler = handler
+        self.frameProvider = frame
+        status = "Starting local bridge…"
+
+        localListener.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in self?.listenerChanged(state, session: id) }
+        }
+        localListener.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor [weak self] in
+                guard let self else { connection.cancel(); return }
+                self.accept(connection, session: id)
+            }
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                startContinuation = continuation
+                startTimeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled, let self, self.session == id, self.port == nil else { return }
+                    self.end(error: Failure.timeout, status: "Local listener timed out")
+                }
+                localListener.start(queue: .main)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.session == id else { return }
+                self.stop()
+            }
+        }
+    }
+
+    func stop() { end(error: Failure.stopped, status: "Stopped") }
+
+    private func end(error: Error, status newStatus: String) {
+        // Invalidate authorization before closing sockets or resuming callers.
+        session = nil; token = nil; port = nil; url = nil
+        handler = nil; frameProvider = nil; inputInFlight = false
+        startTimeout?.cancel(); startTimeout = nil
+        let continuation = startContinuation; startContinuation = nil
+        listener?.cancel(); listener = nil
+        for peer in peers.values {
+            peer.timeout?.cancel(); peer.action?.cancel(); peer.connection.cancel()
+        }
+        peers.removeAll()
+        status = newStatus
+        continuation?.resume(throwing: error)
+    }
+
+    private func listenerChanged(_ state: NWListener.State, session id: UUID) {
+        guard session == id else { return }
+        switch state {
+        case .ready:
+            guard let localPort = listener?.port?.rawValue, localPort > 0,
+                  let token, let localURL = URL(string: "http://127.0.0.1:\(localPort)/#\(token)") else {
+                end(error: Failure.bind, status: "Local listener failed"); return
+            }
+            port = localPort; url = localURL; status = "Local bridge ready on 127.0.0.1"
+            startTimeout?.cancel(); startTimeout = nil
+            let continuation = startContinuation; startContinuation = nil
+            continuation?.resume()
+        case .failed:
+            end(error: Failure.bind, status: "Local listener failed")
+        case .cancelled:
+            end(error: Failure.stopped, status: "Stopped")
+        default: break
+        }
+    }
+
+    private func accept(_ connection: NWConnection, session id: UUID) {
+        guard session == id, port != nil, peers.count < Self.maxPeers,
+              case .hostPort(let host, _) = connection.endpoint, host == NWEndpoint.Host("127.0.0.1") else {
+            connection.cancel(); return
+        }
+        let peerID = UUID()
+        let peer = Peer(connection)
+        peers[peerID] = peer
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                Task { @MainActor [weak self] in self?.close(peerID) }
+            default: break
+            }
+        }
+        peer.timeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            self?.close(peerID)
+        }
+        connection.start(queue: .main)
+        read(peerID: peerID, session: id)
+    }
+
+    private func close(_ peerID: UUID) {
+        guard let peer = peers.removeValue(forKey: peerID) else { return }
+        peer.timeout?.cancel(); peer.action?.cancel(); peer.connection.cancel()
+    }
+
+    private func read(peerID: UUID, session id: UUID) {
+        guard session == id, let peer = peers[peerID], !peer.responding else { return }
+        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.session == id, let peer = self.peers[peerID] else { return }
+                guard error == nil else { self.close(peerID); return }
+                if let data { peer.buffer.append(data) }
+                guard peer.buffer.count <= Self.maxHeader + Self.maxBody + 4 else {
+                    self.respond(peerID, status: 413); return
+                }
+                switch self.parse(peer.buffer) {
+                case .incomplete:
+                    if complete { self.close(peerID) }
+                    else { self.read(peerID: peerID, session: id) }
+                case .invalid(let code): self.respond(peerID, status: code)
+                case .request(let request): self.route(request, peerID: peerID, session: id)
+                }
+            }
+        }
+    }
+
+    private struct Request {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+    private enum ParseResult { case incomplete, invalid(Int), request(Request) }
+
+    private func parse(_ data: Data) -> ParseResult {
+        let delimiter = Data([13, 10, 13, 10])
+        guard let boundary = data.range(of: delimiter) else {
+            return data.count > Self.maxHeader ? .invalid(431) : .incomplete
+        }
+        guard boundary.lowerBound <= Self.maxHeader,
+              let text = String(data: data.prefix(boundary.lowerBound), encoding: .ascii) else { return .invalid(400) }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let line = lines.first else { return .invalid(400) }
+        let pieces = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard pieces.count == 3, pieces[2] == "HTTP/1.1", ["GET", "POST"].contains(pieces[0]),
+              pieces[1].hasPrefix("/"), !pieces[1].contains("?") && !pieces[1].contains("#"),
+              pieces[1].utf8.count <= 64 else { return .invalid(400) }
+        var headers: [String: String] = [:]
+        for header in lines.dropFirst() {
+            guard let colon = header.firstIndex(of: ":") else { return .invalid(400) }
+            let name = String(header[..<colon]).lowercased()
+            guard !name.isEmpty, name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                  headers[name] == nil else { return .invalid(400) }
+            let value = String(header[header.index(after: colon)...]).trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            guard value.utf8.allSatisfy({ $0 >= 32 && $0 <= 126 || $0 == 9 }) else { return .invalid(400) }
+            headers[name] = value
+        }
+        guard headers["transfer-encoding"] == nil, headers["expect"] == nil else { return .invalid(400) }
+        let size: Int
+        if let raw = headers["content-length"] {
+            guard !raw.isEmpty, raw.count <= 6, raw.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let amount = Int(raw), amount >= 0 else { return .invalid(400) }
+            guard amount <= Self.maxBody else { return .invalid(413) }
+            size = amount
+        } else { size = 0 }
+        guard pieces[0] != "GET" || size == 0, pieces[0] != "POST" || headers["content-length"] != nil else { return .invalid(400) }
+        let bodyStart = boundary.upperBound
+        let expected = bodyStart + size
+        guard data.count >= expected else { return .incomplete }
+        // One request per connection; reject pipelined or trailing bytes.
+        guard data.count == expected else { return .invalid(400) }
+        return .request(Request(method: String(pieces[0]), path: String(pieces[1]), headers: headers,
+                                 body: data.subdata(in: bodyStart..<expected)))
+    }
+
+    private func route(_ request: Request, peerID: UUID, session id: UUID) {
+        guard session == id, let port, let token else { close(peerID); return }
+        let host = "127.0.0.1:\(port)", origin = "http://\(host)"
+        guard request.headers["host"] == host,
+              request.headers["origin"] == nil || request.headers["origin"] == origin,
+              request.headers["sec-fetch-site"] == nil || ["same-origin", "none"].contains(request.headers["sec-fetch-site"] ?? "") else {
+            respond(peerID, status: 403); return
+        }
+        if request.method == "GET" {
+            switch request.path {
+            case "/": respond(peerID, status: 200, type: "text/html; charset=utf-8", body: Data(Self.html.utf8)); return
+            case "/app.js": respond(peerID, status: 200, type: "text/javascript; charset=utf-8", body: Data(Self.javascript.utf8)); return
+            case "/style.css": respond(peerID, status: 200, type: "text/css; charset=utf-8", body: Data(Self.css.utf8)); return
+            default: break
+            }
+        }
+        guard Self.constantEqual(request.headers["authorization"] ?? "", "Bearer \(token)") else {
+            respond(peerID, status: 401); return
+        }
+        switch (request.method, request.path) {
+        case ("GET", "/frame"):
+            guard let frame = validFrame() else { respond(peerID, status: 503); return }
+            respond(peerID, status: 200, type: "image/jpeg", body: frame.jpeg)
+        case ("GET", "/state"):
+            guard let frame = validFrame() else { respond(peerID, status: 503); return }
+            let elements = frame.elements.prefix(400).filter { Self.validElement($0) }.map {
+                BridgeElement(role: String($0.role.prefix(48)), x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+            }
+            let info = FrameInfo(width: frame.width, height: frame.height, elements: elements)
+            guard let data = try? JSONEncoder().encode(info) else { respond(peerID, status: 503); return }
+            respond(peerID, status: 200, type: "application/json; charset=utf-8", body: data)
+        case ("POST", "/input"):
+            guard request.headers["origin"] == origin,
+                  request.headers["content-type"]?.lowercased() == "application/json" else { respond(peerID, status: 403); return }
+            guard let action = Self.decodeAction(request.body) else { respond(peerID, status: 400); return }
+            guard !inputInFlight, let handler, let peer = peers[peerID], validFrame() != nil else {
+                respond(peerID, status: 409); return
+            }
+            inputInFlight = true
+            peer.action = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { if self.session == id { self.inputInFlight = false } }
+                guard self.session == id, !Task.isCancelled else { return }
+                do {
+                    try await handler(action)
+                    guard self.session == id, !Task.isCancelled else { return }
+                    self.respond(peerID, status: 204)
+                } catch {
+                    // Native errors can contain sensitive app titles or paths. Never return them.
+                    guard self.session == id, !Task.isCancelled else { return }
+                    self.respond(peerID, status: 409)
+                }
+            }
+        default: respond(peerID, status: 404)
+        }
+    }
+
+    private struct FrameInfo: Codable { let width: Int; let height: Int; let elements: [BridgeElement] }
+    private func validFrame() -> BridgeFrame? {
+        guard let value = frameProvider?(), (1...8192).contains(value.width), (1...8192).contains(value.height),
+              (4...Self.maxFrame).contains(value.jpeg.count), value.jpeg.starts(with: [0xFF, 0xD8]) else { return nil }
+        return value
+    }
+
+    private static func validElement(_ element: BridgeElement) -> Bool {
+        // Only geometry and a conventional AX role; never relay values or labels.
+        element.role.utf8.count <= 48 && element.role.utf8.allSatisfy { ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45 || $0 == 95 || $0 == 32 } &&
+        [element.x, element.y, element.width, element.height].allSatisfy { $0.isFinite && (0...1).contains($0) } &&
+        element.width > 0 && element.height > 0 && element.x + element.width <= 1.00001 && element.y + element.height <= 1.00001
+    }
+
+    private static func constantEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8), b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var difference: UInt8 = 0
+        for i in a.indices { difference |= a[i] ^ b[i] }
+        return difference == 0
+    }
+
+    private static func decodeAction(_ data: Data) -> BridgeAction? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = object["type"] as? String else { return nil }
+        func keys(_ expected: Set<String>) -> Bool { Set(object.keys) == expected.union(["type"]) }
+        func number(_ name: String, _ range: ClosedRange<Double>) -> Double? {
+            guard let value = object[name] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+            let number = value.doubleValue
+            return number.isFinite && range.contains(number) ? number : nil
+        }
+        func integer(_ name: String, _ range: ClosedRange<Int>) -> Int? {
+            guard let n = number(name, Double(range.lowerBound)...Double(range.upperBound)), n.rounded(.towardZero) == n else { return nil }
+            return Int(n)
+        }
+        switch type {
+        case "click":
+            guard keys(["x", "y"]), let x = number("x", 0...1), let y = number("y", 0...1) else { return nil }
+            return .click(x: x, y: y)
+        case "text":
+            guard keys(["text"]), let value = object["text"] as? String, !value.isEmpty, value.utf8.count <= 256,
+                  value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+            return .text(value)
+        case "key":
+            guard keys(["key"]), let key = object["key"] as? String,
+                  ["Backspace", "Delete", "Enter", "Tab", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].contains(key) else { return nil }
+            return .key(key)
+        case "scroll":
+            guard keys(["x", "y", "dx", "dy"]), let x = number("x", 0...1), let y = number("y", 0...1),
+                  let dx = integer("dx", -240...240), let dy = integer("dy", -240...240), dx != 0 || dy != 0 else { return nil }
+            return .scroll(x: x, y: y, dx: dx, dy: dy)
+        case "resize":
+            guard keys(["width", "height"]), let width = integer("width", 320...2400), let height = integer("height", 240...1600) else { return nil }
+            return .resize(width: width, height: height)
+        default: return nil
+        }
+    }
+
+    private func respond(_ peerID: UUID, status code: Int, type: String = "text/plain; charset=utf-8", body: Data? = nil) {
+        guard let peer = peers[peerID], !peer.responding else { return }
+        peer.responding = true
+        let phrase: String
+        switch code {
+        case 200: phrase = "OK"
+        case 204: phrase = "No Content"
+        case 400: phrase = "Bad Request"
+        case 401: phrase = "Unauthorized"
+        case 403: phrase = "Forbidden"
+        case 404: phrase = "Not Found"
+        case 409: phrase = "Input unavailable"
+        case 413: phrase = "Payload Too Large"
+        case 431: phrase = "Request Header Fields Too Large"
+        case 503: phrase = "Frame unavailable"
+        default: phrase = "Error"
+        }
+        let payload = body ?? (code == 204 ? Data() : Data(phrase.utf8))
+        let header = ["HTTP/1.1 \(code) \(phrase)", "Content-Type: \(type)", "Content-Length: \(payload.count)", "Connection: close",
+                      "Cache-Control: no-store, max-age=0", "Pragma: no-cache", "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer",
+                      "Cross-Origin-Resource-Policy: same-origin", "Cross-Origin-Opener-Policy: same-origin", "X-Frame-Options: DENY",
+                      "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                      "Permissions-Policy: camera=(), microphone=(), geolocation=(), display-capture=()", "", ""].joined(separator: "\r\n")
+        var output = Data(header.utf8); output.append(payload)
+        peer.connection.send(content: output, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            Task { @MainActor [weak self] in self?.close(peerID) }
+        })
+    }
+
+    private static let html = #"""
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Porthole — Native preview</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+    <body><header><div><h1>Porthole</h1><p>Local native window preview</p></div><div class="status"><span id="indicator" aria-hidden="true"></span><strong id="status" role="status">Connecting…</strong></div></header>
+    <main><section class="toolbar" aria-label="Preview controls"><label><input id="overlayToggle" type="checkbox"> Accessibility overlay</label><div class="dimensions"><label>Width <input id="width" type="number" min="320" max="2400" value="900"></label><label>Height <input id="height" type="number" min="240" max="1600" value="640"></label><button id="resize" type="button">Resize</button></div></section>
+    <div id="stage" tabindex="0" role="group" aria-label="Native window input area"><p id="empty">Waiting for an approved native window.</p><div id="window"><img id="frame" alt="Live native window" draggable="false" hidden><div id="overlay" hidden aria-hidden="true"></div></div></div>
+    <section class="typing"><label for="text">Send plain text</label><input id="text" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="Text to the approved window"><button id="send" type="button">Send</button></section>
+    <p id="help">Click the preview to focus it, then type or scroll. Input is permitted only by the selected native driver. Do not enter passwords or other sensitive data. Frames are ephemeral; stop the session in Porthole to revoke access.</p><p id="actionStatus" role="status"></p></main></body></html>
+    """#
+    private static let css = #"""
+    :root{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f6f6f7;color:#202124}*{box-sizing:border-box}body{margin:0}header{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid #d6d7db;background:#fff}h1{font-size:1.15rem;margin:0}header p{color:#62656c;font-size:.85rem;margin:.2rem 0 0}.status{display:flex;align-items:center;gap:.5rem;font-size:.85rem}#indicator{height:.6rem;width:.6rem;background:#999;border-radius:50%}#indicator.live{background:#25834d}main{margin:0 auto;max-width:120rem;padding:1rem 1.5rem}.toolbar,.typing{display:flex;align-items:center;flex-wrap:wrap;gap:.75rem;padding:.8rem 0}.toolbar{justify-content:space-between}.dimensions{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}label{font-size:.85rem;font-weight:500}input,button{font:inherit;font-size:.85rem;padding:.55rem .65rem;border:1px solid #b9bcc2;border-radius:.4rem;background:#fff;color:inherit}input[type=number]{width:5.5rem}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}input:focus-visible,button:focus-visible,#stage:focus-visible{outline:2px solid #3778e5;outline-offset:2px}#stage{display:grid;place-items:center;min-height:12rem;background:#e4e5e8;border:1px solid #d0d1d5;border-radius:.6rem;padding:1rem;overflow:auto}#window{position:relative;max-width:100%;line-height:0}#frame{display:block;max-width:100%;height:auto;user-select:none;cursor:default}#frame[hidden],#overlay[hidden]{display:none}#overlay{position:absolute;inset:0;pointer-events:none}.element{position:absolute;border:1px solid #228de3;background:#2084d312;overflow:hidden;color:#1372b8;font:10px/12px system-ui}.element span{position:absolute;left:0;top:0;padding:1px 2px;background:#e6f5ff;white-space:nowrap}#empty{color:#686b72;font-size:.9rem}.typing input{flex:1;min-width:8rem}#help,#actionStatus{font-size:.78rem;color:#62656c;line-height:1.5;margin:.6rem 0}#actionStatus{min-height:1.2em}@media(prefers-color-scheme:dark){:root{background:#161719;color:#e5e6e9}header{background:#212225;border-color:#36383c}header p,#help,#actionStatus,#empty{color:#b4b6bd}#stage{background:#212225;border-color:#3b3d42}input,button{background:#27282c;border-color:#45474d}.element span{background:#18374c;color:#bde3ff}}
+    """#
+    private static let javascript = #"""
+    (()=>{'use strict';
+    const $=id=>document.getElementById(id), status=$('status'), indicator=$('indicator'), frame=$('frame'), overlay=$('overlay'), stage=$('stage'), empty=$('empty'), actionStatus=$('actionStatus');
+    const token=location.hash.slice(1); history.replaceState(null,'',location.pathname);
+    if(!/^[0-9a-f]{64}$/.test(token)){status.textContent='Session link required'; empty.textContent='Copy a fresh session link from the native Porthole app.'; $('resize').disabled=true; $('send').disabled=true;return;}
+    const auth={'Authorization':'Bearer '+token}; let live=false, halted=false, currentURL=null, pollCount=0, busy=false, inputEpoch=0, overlayGeneration=0, queuedScroll=null;const inputQueue=[];
+    const mark=(connected,message)=>{live=connected;indicator.classList.toggle('live',connected);status.textContent=message;$('resize').disabled=!connected;$('send').disabled=!connected;};
+    const clear=()=>{inputEpoch++; overlayGeneration++;queuedScroll=null;for(const item of inputQueue.splice(0))item.resolve(false);frame.hidden=true;frame.removeAttribute('src');overlay.replaceChildren();overlay.hidden=true;empty.hidden=false;empty.textContent='No approved frame is available.';if(currentURL){URL.revokeObjectURL(currentURL);currentURL=null;}};
+    const request=(path,options={})=>fetch(path,{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(7000),...options,headers:{...auth,...(options.headers||{})}});
+    const coordinates=e=>{const r=frame.getBoundingClientRect();if(frame.hidden||!r.width||!r.height)return null;let x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;return x>=0&&x<=1&&y>=0&&y<=1?{x,y}:null;};
+    function send(action){if(!live||halted)return Promise.resolve(false);if(inputQueue.length>=32){actionStatus.textContent='Input queue is full; pause briefly.';return Promise.resolve(false);}return new Promise(resolve=>{inputQueue.push({action,resolve,epoch:inputEpoch});void pump();});}
+    async function pump(){if(busy||!live||halted)return;const item=inputQueue.shift();if(!item)return;if(item.epoch!==inputEpoch){item.resolve(false);void pump();return;}busy=true;try{const result=await request('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item.action)});if(result.status===401||result.status===403){halted=true;clear();mark(false,'Session ended');item.resolve(false);}else if(!result.ok){actionStatus.textContent='Input was not accepted by the native driver.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}else{if(item.epoch===inputEpoch)actionStatus.textContent='';item.resolve(item.epoch===inputEpoch);}}catch{actionStatus.textContent='Native window input unavailable.';for(const pending of inputQueue.splice(0))pending.resolve(false);item.resolve(false);}finally{busy=false;void pump();}}
+    async function updateOverlay(){const generation=++overlayGeneration;if(!$('overlayToggle').checked||!live){overlay.hidden=true;overlay.replaceChildren();return;}try{const response=await request('/state');if(!response.ok||generation!==overlayGeneration||!live)return;const data=await response.json();if(generation!==overlayGeneration||!live)return;const nodes=document.createDocumentFragment();for(const e of Array.isArray(data.elements)?data.elements.slice(0,400):[]){if(!e||!['x','y','width','height'].every(k=>Number.isFinite(e[k])&&e[k]>=0&&e[k]<=1))continue;const div=document.createElement('div');div.className='element';div.dataset.axRole=String(e.role||'');div.style.left=(e.x*100)+'%';div.style.top=(e.y*100)+'%';div.style.width=(e.width*100)+'%';div.style.height=(e.height*100)+'%';const label=document.createElement('span');label.textContent=String(e.role||'');div.appendChild(label);nodes.appendChild(div);}overlay.replaceChildren(nodes);overlay.hidden=false;}catch{overlay.hidden=true;}}
+    async function poll(){if(halted)return;if(document.visibilityState==='hidden'){setTimeout(poll,750);return;}try{const response=await request('/frame');if(response.status===401||response.status===403){halted=true;clear();mark(false,'Session ended');return;}if(!response.ok){clear();mark(false,'Waiting for approved frame');setTimeout(poll,500);return;}const jpeg=await response.blob();if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');setTimeout(poll,750);return;}if(jpeg.size>8388608||jpeg.type!=='image/jpeg')throw Error('Invalid frame');const url=URL.createObjectURL(jpeg);const prior=currentURL;currentURL=url;frame.src=url;frame.hidden=false;empty.hidden=true;mark(true,'Live · localhost');if(prior)URL.revokeObjectURL(prior);if(++pollCount%5===1&&$('overlayToggle').checked)await updateOverlay();setTimeout(poll,180);}catch{clear();mark(false,'Disconnected');setTimeout(poll,750);}}
+    frame.addEventListener('click',e=>{if(e.button!==0)return;const p=coordinates(e);if(p&&live){stage.focus({preventScroll:true});void send({type:'click',...p});}});
+    stage.addEventListener('keydown',e=>{if(!live||e.isComposing||e.metaKey||e.ctrlKey||e.altKey||e.target!==stage)return;const allowed=['Backspace','Delete','Enter','Tab','Escape','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'];if(allowed.includes(e.key)){if(e.key==='Escape'){stage.blur();return;}if(e.key==='Tab'&&e.shiftKey){return;}e.preventDefault();void send({type:'key',key:e.key});}else if([...e.key].length===1){e.preventDefault();void send({type:'text',text:e.key});}});
+    frame.addEventListener('wheel',e=>{if(!live||document.activeElement!==stage)return;const p=coordinates(e);if(!p)return;e.preventDefault();const cap=n=>Math.max(-240,Math.min(240,Math.round(n)));queuedScroll={type:'scroll',...p,dx:cap((queuedScroll?.dx||0)+e.deltaX),dy:cap((queuedScroll?.dy||0)+e.deltaY)};},{passive:false});
+    setInterval(()=>{if(queuedScroll&&!busy&&!inputQueue.length&&live){const item=queuedScroll;queuedScroll=null;if(item.dx||item.dy)void send(item);}},75);
+    $('overlayToggle').addEventListener('change',()=>void updateOverlay());
+    $('resize').addEventListener('click',()=>{const width=Number($('width').value),height=Number($('height').value);if(Number.isInteger(width)&&Number.isInteger(height)&&width>=320&&width<=2400&&height>=240&&height<=1600)void send({type:'resize',width,height});else actionStatus.textContent='Choose a supported window size.';});
+    $('send').addEventListener('click',async()=>{const input=$('text'),text=input.value;if(text&&await send({type:'text',text})){input.value='';stage.focus({preventScroll:true});}});
+    $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();$('send').click();}});
+    frame.addEventListener('error',()=>{clear();mark(false,'Frame unavailable');});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');}});window.addEventListener('pagehide',()=>{halted=true;clear();});
+    mark(false,'Connecting…');void poll();})();
+    """#
+}

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Install a local-only Porthole target and launcher; never mutate tracked project files."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import subprocess
+import tempfile
+
+def git(cwd, *args, check=True):
+    return subprocess.run(['git','-C',str(cwd),*args],text=True,capture_output=True,check=check)
+
+def atomic(path: Path, data: bytes, mode: int) -> None:
+    fd, temp = tempfile.mkstemp(dir=path.parent,prefix='.porthole-write-')
+    try:
+        with os.fdopen(fd,'wb') as out: out.write(data)
+        os.chmod(temp,mode); os.replace(temp,path)
+    finally:
+        if os.path.exists(temp): os.unlink(temp)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--project',type=Path,required=True)
+    p.add_argument('--app',type=Path,required=True,help='Exact built sanitized development .app; not a production account app')
+    p.add_argument('--porthole',type=Path,default=Path.home()/'Library/Caches/Porthole/Porthole.app')
+    args=p.parse_args()
+    project=args.project.resolve(strict=True)
+    app=args.app.resolve(strict=True)
+    tool=args.porthole.resolve(strict=True)
+    if app.suffix!='.app' or tool.suffix!='.app': raise ValueError('Expected exact .app paths')
+    identifier=plistlib.loads((app/'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier')
+    toolid=plistlib.loads((tool/'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier')
+    if not isinstance(identifier,str) or not identifier or toolid!='com.proxsyi.porthole.dev' or identifier==toolid:
+        raise ValueError('App identity mismatch')
+    root=Path(git(project,'rev-parse','--show-toplevel').stdout.strip()).resolve()
+    if root != project: raise ValueError('Choose the exact consuming Git project root.')
+    if git(root,'ls-files','--','.porthole/').stdout.strip(): raise ValueError('Refusing to change tracked .porthole files.')
+    folder=root/'.porthole'
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()): raise ValueError('Local installation location is not a normal directory.')
+    config=folder/'target.json'; launcher=folder/'open'
+    if folder.exists():
+        if any(path.is_symlink() for path in (config,launcher)): raise ValueError('Refusing to replace linked files.')
+        if config.exists():
+            old=json.loads(config.read_text())
+            if old.get('schema')!=1 or old.get('capturePolicy')!='sanitized-development-only' or old.get('projectRoot')!=str(root):
+                raise ValueError('Existing installation is not recognized.')
+        elif any(folder.iterdir()): raise ValueError('Unrecognized existing .porthole folder.')
+        if launcher.exists() and not launcher.read_text().startswith('#!/bin/bash\n# Porthole local launcher\n'):
+            raise ValueError('Refusing to replace an unrelated launcher.')
+    exclude=Path(git(root,'rev-parse','--path-format=absolute','--git-path','info/exclude').stdout.strip())
+    if exclude.is_symlink(): raise ValueError('Refusing to replace linked Git excludes.')
+    exclude.parent.mkdir(parents=True,exist_ok=True)
+    previous=exclude.read_bytes() if exclude.exists() else b''
+    rule=b'/.porthole/'
+    if rule not in previous.splitlines():
+        atomic(exclude,previous+(b'\n' if previous and not previous.endswith(b'\n') else b'')+rule+b'\n',0o644)
+    if git(root,'check-ignore','-q','--','.porthole/target.json',check=False).returncode!=0:
+        raise ValueError('Git did not honor the local ignore rule; no app files installed.')
+    folder.mkdir(mode=0o700,exist_ok=True)
+    record={'schema':1,'projectRoot':str(root),'appPath':str(app),'bundleIdentifier':identifier,'capturePolicy':'sanitized-development-only'}
+    atomic(config,(json.dumps(record,indent=2,sort_keys=True)+'\n').encode(),0o600)
+    command='/usr/bin/open -a '+shlex.quote(str(tool))+' --args --project-config '+shlex.quote(str(config))
+    atomic(launcher,('#!/bin/bash\n# Porthole local launcher\n'+command+'\n').encode(),0o700)
+    print('Installed ignored local Porthole target and launcher in .porthole/. No tracked changes.')
+if __name__=='__main__':
+    try: main()
+    except (ValueError,OSError,subprocess.CalledProcessError) as e: raise SystemExit('Installation failed: '+str(e))
