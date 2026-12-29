@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 struct PortholeView: View {
     @StateObject private var bridge = LoopbackBridge()
+    @ObservedObject private var updates = ReleaseUpdateStore.shared
     @State private var fixture: FixtureDriver?
     @State private var native: WindowDriver?
     @State private var installation: ProjectInstall?
@@ -26,6 +27,14 @@ struct PortholeView: View {
             } else {
                 targetControls
             }
+            if case .available(let version, let url) = updates.state {
+                HStack {
+                    Label("Update \(version) available", systemImage: "arrow.down.circle").font(.caption)
+                    Spacer()
+                    Button("Release…") { NSWorkspace.shared.open(url) }
+                        .help("Open the official GitHub release. Porthole does not install updates automatically.")
+                }
+            }
             if !error.isEmpty {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -42,6 +51,7 @@ struct PortholeView: View {
             Text("Share only the selected development window. Do not open credentials, private data or production accounts. Unsafe or unsupported surfaces block capture or input.")
         }
         .onDisappear { Task { await stop() } }
+        .task { await updates.checkOnLaunch() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
         }
@@ -65,6 +75,7 @@ struct PortholeView: View {
                 Button(installation == nil ? "Choose…" : "Change…") { chooseInstallation() }
                     .disabled(busy)
                     .help("Open a project's local .porthole/target.json")
+                updateMenu
             }
             HStack(spacing: 6) {
                 permission("Screen Recording", kind: .screen)
@@ -126,6 +137,7 @@ struct PortholeView: View {
                 Label("Active", systemImage: "lock.shield.fill")
                     .font(.caption.weight(.medium)).foregroundStyle(.green)
                     .help("Local authenticated session. Frames are not recorded.")
+                updateMenu
             }
             if let native {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -148,6 +160,23 @@ struct PortholeView: View {
                 Button("Stop", role: .destructive) { Task { await stop() } }
             }
         }
+    }
+
+    private var updateMenu: some View {
+        Menu {
+            Text(updates.state.message)
+            if case .available(_, let url) = updates.state {
+                Button("View official release…") { NSWorkspace.shared.open(url) }
+            }
+            Button("Check for updates") { Task { await updates.checkNow() } }
+                .disabled(updates.state.checking)
+        } label: {
+            Image(systemName: "arrow.down.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel("Software updates")
+        .help(updates.state.message)
     }
 
     private func permission(_ name: String, kind: PermissionAccess.Kind) -> some View {
