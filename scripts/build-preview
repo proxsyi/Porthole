@@ -154,7 +154,8 @@ if [[ "$release" == "1" ]]; then
     codesign --force --sign "$identity" --timestamp --options runtime "$version_dir/Updater.app"
     codesign --force --sign "$identity" --timestamp --options runtime "$embedded"
     codesign --force --sign "$identity" --timestamp --options runtime "$staged_bundle"
-    if ! codesign -dv --verbose=4 "$staged_bundle" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    signing_details="$(codesign -dv --verbose=4 "$staged_bundle" 2>&1)"
+    if ! grep -q '^Authority=Developer ID Application:' <<<"$signing_details"; then
         echo "Release signing requires a Developer ID Application identity." >&2
         exit 1
     fi

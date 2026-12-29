@@ -15,7 +15,8 @@ public="$(tr -d '[:space:]' < Updates/public-key.txt)"
 [[ -d "$app" && "$(basename "$app")" == "Porthole.app" && ! -e "$out" ]] || { echo "Provide Porthole.app and a new output directory." >&2; exit 2; }
 [[ -x "$tools/generate_keys" && -x "$tools/sign_update" ]] || { echo "Build the pinned Sparkle package first." >&2; exit 1; }
 codesign --verify --strict --deep "$app"
-if ! codesign -dv --verbose=4 "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+signing_details="$(codesign -dv --verbose=4 "$app" 2>&1)"
+if ! grep -q '^Authority=Developer ID Application:' <<<"$signing_details"; then
     echo "An approved Developer ID-signed release bundle is required. An ad-hoc preview cannot be published." >&2
     exit 1
 fi
