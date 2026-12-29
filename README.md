@@ -2,76 +2,77 @@
 
 **A local window into native development.**
 
-Porthole opens a real native development window as an interactive localhost preview. The app renders natively; the browser displays live frames and sends constrained actions back to the approved window. It does not turn SwiftUI into HTML, rewrite app code, or become part of the consuming app.
+Open a native macOS development window as an interactive browser preview, without rebuilding your app for the web.
 
-> Development preview · macOS 15+ · Swift / SwiftUI · No runtime dependencies
+`macOS 15+` · `Swift 6` · `Local-first` · [MIT License](LICENSE)
+
+![Porthole displaying an interactive native SwiftUI sample with accessibility overlays](docs/images/fixture-preview.png)
 
 ## Get started
 
-Build once on your Mac (Xcode / Swift 6 required):
+Requires macOS 15 or later and Xcode or the Swift 6 toolchain.
 
 ```sh
+git clone https://github.com/proxsyi/Porthole.git
+cd Porthole
 ./scripts/build-preview
 open "$HOME/Library/Caches/Porthole/Porthole.app"
 ```
 
-1. Choose **Sample** in Porthole to explore it without any security permissions.
-2. Click **Open preview**. Try Increment, the practice text field, scrolling, and resize.
-3. Enable **Overlay** to inspect measured control regions.
-4. Choose **Stop** in Porthole when finished. Closing the control window also stops access.
+Click **Sample**, then **Open preview** to try a native SwiftUI window without granting screen or accessibility permissions. Use **Stop** to end the session.
 
-The fixture is an actual native SwiftUI window rendered through AppKit. Its driver routes supported actions to the same local fixture model as the native controls. It uses synthetic data only.
+## Use with your project
 
-## Install into a project
-
-Point Porthole at an exact, built, sanitized development app. No source or release packaging changes are needed. For Basket:
+Build your development app separately, then run:
 
 ```sh
 ./scripts/install-project \
-  --project "/path/to/your/project" \
-  --app "/path/to/YourDevelopmentApp.app"
+  --project /path/to/your/project \
+  --app /path/to/YourDevelopmentApp.app
 ```
 
-Open that project's local launcher:
+From your project directory:
 
 ```sh
 ./.porthole/open
 ```
 
-The installer creates the local target record and launcher under `.porthole/`, adds `/.porthole/` to that repository's **local** `.git/info/exclude`, and verifies Git ignores the installation. It refuses tracked files, unrecognized installations and mismatched app identities. It never edits the tracked `.gitignore` or copies Porthole into the release. Re-run the installer when the app path changes. Updating the central Porthole app updates all installations.
+1. Launch your development app.
+2. Click **Screen Recording** and **Accessibility** to open macOS’s permission requests. Grant access if you choose.
+3. Click **Find windows**, select the exact development window, and click **Start**.
+4. Open the preview in your browser or local design tool.
 
-Start your development app yourself. In Porthole, select its project installation, check the two permission indicators (use Settings and Refresh as needed), find and select the exact window, and press Start to approve it. Porthole does not launch or select arbitrary user windows from the web.
+The installer adds a local `.porthole/` launcher and configuration, automatically excluded from Git. It never modifies your tracked project files or includes Porthole in production builds. Updating the central Porthole app updates all local installations.
 
-## How it works
+## Features
 
-| Layer | Job |
-| --- | --- |
-| Native selector | Select one exact development app/window; explicit start, stop and status |
-| Window driver | ScreenCaptureKit window-only snapshots; accessibility-tree verification, geometry and constrained native input |
-| Local bridge | IPv4 loopback on an ephemeral port, cryptographic per-session bearer, exact Host/Origin checks, bounded requests |
-| Browser | Live JPEG frames, click/type/scroll/resize, optional overlay and plain-text disclosure |
+- **Native preview:** Live frames from the selected window, without a parallel web implementation.
+- **Interactive controls:** Click, text entry, scroll and resize where the native target supports them.
+- **Accessibility overlay:** Inspect control regions and roles in the browser.
+- **Local by design:** An authenticated loopback-only session, explicitly started and stopped.
+- **Development-only installation:** Integrate with Git projects without adding a runtime dependency.
 
-The native driver uses public ScreenCaptureKit and Accessibility APIs. A fresh identity/AX check brackets capture and precedes delivery and input. Only the selected window is captured; no screen, microphone, system audio, recordings, or cloud services. A new session uses a new token; the browser removes the fragment from its URL and does not persist the token. Stop invalidates the session and closes the listener. Hidden tabs discard displayed frames and pause polling.
+## Updates
 
-## Permissions and limitations
+Porthole checks the official GitHub releases on launch and offers the release link if a newer stable version is available. It never silently installs or executes downloaded code.
 
-- **Fixture:** no Screen Recording or Accessibility permissions; real native fixture and its browser workflow tested.
-- **Other development apps:** manually grant Screen Recording and Accessibility in System Settings if you choose. Porthole only checks them; it does not request, grant, or bypass them. Real third-party/native target operation needs an explicitly approved test and is **not yet live verified**.
-- Only sanitized development windows: no production accounts, credentials, private documents or sensitive custom-drawn content. An inaccessible or uncertain accessibility tree or detected secure/credential field blocks capture/input; AX cannot identify every custom-drawn sensitive pixel. Do not use it to view those surfaces.
-- Background input is limited to exact verified Accessibility actions (ordinary controls, selected ordinary text, scrollbars, window size). Process-targeted mouse/key events require the selected native window already focused. Unsupported actions reject; no activation, global event injection, drag, arbitrary key chords, or commands. Some apps therefore remain read-only or partially interactive.
-- JPEG snapshots are low-frame-rate development previews, not a lossless video stream. The overlay exposes only normalized regions and roles, not values, labels or semantic source bindings. Gui can inspect the local web frame/overlay, not edit a real SwiftUI view tree through HTML.
+## Security & limitations
 
-## Verify
+Porthole is for **sanitized development windows**, not production accounts, private documents, credentials or other sensitive content. An inaccessible or unsafe accessibility tree blocks capture or input, but accessibility metadata cannot identify every sensitive custom-drawn pixel.
+
+- No screen-wide capture, audio, recording, cloud streaming or public listener.
+- Per-session authentication, strict Host/Origin validation and bounded requests. Closing or stopping a session revokes its access.
+- Native input stays scoped to the verified target. Unsupported actions are rejected; some apps will be partially interactive or read-only.
+- A browser sees native pixels and optional control regions, not a real SwiftUI DOM or source mapping. It does not rewrite Swift code.
+- The native sample is verified. Integration with other native windows depends on their accessibility support and requires testing.
+
+## Development
 
 ```sh
 ./scripts/build-preview
-./scripts/check-fixture    # isolated Chrome + actual native sample + local Vision OCR
+./scripts/check-fixture
 ```
 
-The check proves native pixels, measured control regions, click, text, resize, scroll, token/Host/Origin/action rejection, and disconnect behavior. It uses an isolated headless fixture and browser; no real user app is accessed. The generated development app is signed locally, not notarized or published.
+The isolated Chrome + native SwiftUI fixture check verifies pixels, overlays, interaction, resizing, scrolling, request validation and session revocation. It does not access a real user app. The local build is development-signed, not notarized.
 
-## Project boundaries
-
-Porthole itself is a separate, local development tool. Its consumer installations are ignored and never ship. **Site Foundry** is the design system: selected tokens, UI fragments and reproducible design source belong in the consuming repository, while authoring tooling stays out of production outputs. Future drivers can integrate other native frameworks without altering this bridge or weakening its authorization boundary.
-
-Project: [Porthole on GitHub](https://github.com/proxsyi/Porthole).
+Made by [@proxsyi](https://github.com/proxsyi). Licensed under [MIT](LICENSE).
