@@ -20,6 +20,7 @@ async function eventually(f, description) {
 assert.equal((await fetch(origin+'/frame')).status,401);
 const raw=opts=>new Promise((resolve,reject)=>{const req=http.request(origin+'/state',{...opts,method:'GET'},res=>{res.resume();resolve(res.statusCode)});req.on('error',reject);req.end()});
 assert.equal(await raw({headers:{...auth,Host:'not-the-loopback-host.invalid'}}),403);
+assert.equal(await raw({headers:{...auth,'Sec-Fetch-Site':'same-site'}}),403);
 const post=(body,source)=>fetch(origin+'/input',{method:'POST',headers:{...auth,Origin:source,'Content-Type':'application/json'},body:JSON.stringify(body)});
 assert.equal((await post({type:'click',x:.5,y:.5},'http://wrong.invalid')).status,403);
 assert.equal((await post({type:'command',command:'not-supported'},origin)).status,400);
@@ -43,9 +44,15 @@ async function clickRole(role){
   await waitTime(350);
 }
 try {
-  await call('Page.navigate',{url:session.href});
-  await eventually(()=>evalJS("document.querySelector('#status')?.textContent==='Live · localhost' && document.querySelector('#frame')?.naturalWidth>0"),'real browser native stream');
+  await call('Page.navigate',{url:origin+'/'});
+  await eventually(()=>evalJS("document.querySelector('#connectSession')?.hidden===false"),'token-free same-origin connection form');
   assert.equal(await evalJS('location.hash'), '');
+  await evalJS("document.querySelector('#sessionLink').value='http://example.invalid/#'+'a'.repeat(64);document.querySelector('#connectSession').requestSubmit()");
+  assert.equal(await evalJS("document.querySelector('#connectStatus').textContent.includes('current link') && document.querySelector('#sessionLink').value===''") ,true);
+  assert.equal(await evalJS('location.origin'), origin);
+  await evalJS("document.querySelector('#sessionLink').value="+JSON.stringify(session.href)+";document.querySelector('#connectSession').requestSubmit()");
+  await eventually(()=>evalJS("document.querySelector('#status')?.textContent==='Live · localhost' && document.querySelector('#frame')?.naturalWidth>0"),'real browser native stream via same-origin form');
+  assert.equal(await evalJS("location.href==="+JSON.stringify(origin+'/')+" && document.querySelector('#sessionLink').value==='' && localStorage.length===0 && sessionStorage.length===0"), true);
   await evalJS("document.querySelector('#overlayToggle').click()");
   await eventually(()=>evalJS("document.querySelectorAll('.element').length===3"),'three actual fixture control regions');
   const initial=await getFrame(); await writeFile(dir+'/before.jpg',initial);

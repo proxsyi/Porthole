@@ -410,7 +410,7 @@ final class LoopbackBridge: ObservableObject {
     <details class="typing" id="typing"><summary title="Send plain text to the selected window">Text</summary><div class="popover"><label for="text" class="sr-only">Plain text</label><input id="text" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="Plain text"><button id="send" type="button">Send</button></div></details>
     <details class="help"><summary aria-label="Preview help" title="Preview help">?</summary><div class="popover help-popover">Click the preview to type or scroll. Never enter credentials or private data. Stop the session in Porthole.</div></details>
     </section><div class="status"><span id="indicator" aria-hidden="true"></span><strong id="status" role="status">Connecting…</strong></div></header>
-    <main><div id="stage" tabindex="0" role="group" aria-label="Native window input area"><p id="empty">Waiting for window…</p><div id="window"><img id="frame" alt="Live native window" draggable="false" hidden><div id="overlay" hidden aria-hidden="true"></div></div></div><p id="actionStatus" role="status"></p></main></body></html>
+    <main><div id="stage" tabindex="0" role="group" aria-label="Native window input area"><form id="connectSession" hidden autocomplete="off" aria-label="Connect native preview"><label for="sessionLink">Local Porthole session link</label><p>Copy link in Porthole and paste it here. The link stays out of the address bar.</p><input id="sessionLink" type="password" autocomplete="off" spellcheck="false" required placeholder="Paste session link"><button type="submit">Connect</button><p id="connectStatus" role="status"></p></form><p id="empty">Waiting for window…</p><div id="window"><img id="frame" alt="Live native window" draggable="false" hidden><div id="overlay" hidden aria-hidden="true"></div></div></div><p id="actionStatus" role="status"></p></main></body></html>
     """#
     private static let css = #"""
     :root{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f5f5f6;color:#202124}
@@ -425,15 +425,20 @@ final class LoopbackBridge: ObservableObject {
     main{margin:0 auto;padding:8px;display:grid;gap:0}#stage{display:grid;place-items:center;min-height:calc(100dvh - 70px);background:#e7e7eb;border:1px solid #d0d1d5;border-radius:5px;padding:8px;overflow:auto;position:relative}
     #window{position:relative;max-width:100%;line-height:0;display:inline-block}#frame{display:block;max-width:100%;max-height:calc(100dvh - 84px);width:auto;height:auto;user-select:none;cursor:default}#frame[hidden],#overlay[hidden]{display:none}
     #overlay{position:absolute;inset:0;pointer-events:none}.element{position:absolute;border:1px solid #228de3;background:#2084d312;overflow:hidden;color:#1372b8;font:10px/12px system-ui}.element span{position:absolute;left:0;top:0;padding:1px 2px;background:#e6f5ff;white-space:nowrap}
-    #empty{color:#686b72;font-size:13px}#actionStatus{font-size:12px;color:#805800;margin:6px 0 0}#actionStatus:empty{display:none}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-    @media(prefers-color-scheme:dark){:root{background:#161719;color:#e5e6e9}header,.popover{background:#212225;border-color:#383a40}#empty{color:#b4b6bd}#actionStatus{color:#edc46b}#stage{background:#1d1e20;border-color:#383a40}input,button,summary{background:#27282c;border-color:#45474d}.element span{background:#18374c;color:#bde3ff}}
+    #connectSession{width:min(420px,100%);padding:18px;border:1px solid #d0d1d5;border-radius:8px;background:white}#connectSession[hidden]{display:none}#connectSession label{font-size:14px;font-weight:600}#connectSession p{font-size:12px;color:#686b72;line-height:1.4}#sessionLink{width:100%;margin:8px 0}#connectStatus{min-height:1em;color:#805800}#empty{color:#686b72;font-size:13px}#actionStatus{font-size:12px;color:#805800;margin:6px 0 0}#actionStatus:empty{display:none}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+    @media(prefers-color-scheme:dark){:root{background:#161719;color:#e5e6e9}header,.popover{background:#212225;border-color:#383a40}#empty{color:#b4b6bd}#connectSession{background:#212225;border-color:#383a40}#connectSession p{color:#b4b6bd}#connectStatus{color:#edc46b}#actionStatus{color:#edc46b}#stage{background:#1d1e20;border-color:#383a40}input,button,summary{background:#27282c;border-color:#45474d}.element span{background:#18374c;color:#bde3ff}}
     @media(max-width:640px){header{gap:8px;padding:8px}.toolbar{margin-left:0;gap:6px}.status{margin-left:auto}#stage{min-height:calc(100dvh - 110px)}#frame{max-height:calc(100dvh - 124px)}main{padding:5px}}
     """#
     private static let javascript = #"""
     (()=>{'use strict';
     const $=id=>document.getElementById(id), status=$('status'), indicator=$('indicator'), frame=$('frame'), overlay=$('overlay'), stage=$('stage'), empty=$('empty'), actionStatus=$('actionStatus');
-    const token=location.hash.slice(1); history.replaceState(null,'',location.pathname);
-    if(!/^[0-9a-f]{64}$/.test(token)){status.textContent='Session link required'; empty.textContent='Open a fresh link from Porthole.'; $('resize').disabled=true; $('send').disabled=true;return;}
+    const fragment=location.hash.slice(1); history.replaceState(null,'',location.pathname);
+    // A browser opened from Porthole can use its fragment as before. Embedded
+    // design previews instead navigate directly to this exact token-free origin.
+    // The masked form authenticates in memory without adding the secret to history.
+    const form=$('connectSession'),field=$('sessionLink'),connectStatus=$('connectStatus');
+    let started=false;
+    function begin(token){if(started||!/^[0-9a-f]{64}$/.test(token))return;started=true;field.value='';form.hidden=true;empty.hidden=false;
     const auth={'Authorization':'Bearer '+token}; let live=false, halted=false, currentURL=null, pollCount=0, busy=false, inputEpoch=0, overlayGeneration=0, queuedScroll=null;const inputQueue=[];
     const mark=(connected,message)=>{live=connected;indicator.classList.toggle('live',connected);status.textContent=message;$('resize').disabled=!connected;$('send').disabled=!connected;};
     const clear=()=>{inputEpoch++; overlayGeneration++;queuedScroll=null;for(const item of inputQueue.splice(0))item.resolve(false);frame.hidden=true;frame.removeAttribute('src');overlay.replaceChildren();overlay.hidden=true;empty.hidden=false;empty.textContent='No frame available.';if(currentURL){URL.revokeObjectURL(currentURL);currentURL=null;}};
@@ -452,6 +457,10 @@ final class LoopbackBridge: ObservableObject {
     $('send').addEventListener('click',async()=>{const input=$('text'),text=input.value;if(text&&await send({type:'text',text})){input.value='';$('typing').open=false;stage.focus({preventScroll:true});}});
     $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();$('send').click();}});
     frame.addEventListener('error',()=>{clear();mark(false,'Frame unavailable');});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){clear();mark(false,'Preview paused');}});window.addEventListener('pagehide',()=>{halted=true;clear();});
-    mark(false,'Connecting…');void poll();})();
+    mark(false,'Connecting…');void poll();}
+    if(/^[0-9a-f]{64}$/.test(fragment)){begin(fragment);return;}
+    status.textContent='Session link required'; empty.hidden=true; form.hidden=false; $('resize').disabled=true; $('send').disabled=true;
+    form.addEventListener('submit',event=>{event.preventDefault();if(started)return;let address;const pasted=field.value.trim();field.value='';try{address=new URL(pasted);}catch{}if(!address||address.origin!==location.origin||address.protocol!=='http:'||address.hostname!=='127.0.0.1'||address.username||address.password||address.pathname!=='/'||address.search||!/^#[a-f0-9]{64}$/.test(address.hash)){connectStatus.textContent='Paste the current link for this Porthole session.';return;}connectStatus.textContent='';begin(address.hash.slice(1));});
+    })();
     """#
 }
