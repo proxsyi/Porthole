@@ -21,18 +21,7 @@ struct PortholeView: View {
     private var permissionOK: Bool { hasScreen && hasAccessibility }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "rectangle.inset.filled.and.person.filled")
-                    .font(.title2).foregroundStyle(.tint)
-                Text("Porthole").font(.title2.weight(.semibold))
-                Spacer()
-                Label(running ? "Active" : "Stopped", systemImage: running ? "circle.fill" : "circle")
-                    .foregroundStyle(running ? Color.green : Color.secondary)
-                    .font(.caption.weight(.medium))
-                    .help(running ? "The authenticated local bridge is active." : "No capture or local listener is running.")
-            }
-            Divider()
+        VStack(alignment: .leading, spacing: 8) {
             if running, let url = bridge.url {
                 activeSession(url)
             } else {
@@ -43,8 +32,10 @@ struct PortholeView: View {
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(20)
-        .frame(minWidth: 490, minHeight: 230, alignment: .topLeading)
+        .padding(12)
+        .frame(width: 360, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
+        .controlSize(.small)
         .confirmationDialog("Start preview?", isPresented: $confirmNative, titleVisibility: .visible) {
             Button("Start local session") { Task { await startNative() } }
             Button("Cancel", role: .cancel) {}
@@ -60,7 +51,7 @@ struct PortholeView: View {
     }
 
     private var targetControls: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Target").font(.caption).foregroundStyle(.secondary)
@@ -73,16 +64,17 @@ struct PortholeView: View {
                     .disabled(busy)
                     .help("Open a project's local .porthole/target.json")
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 6) {
                 permission("Screen Recording", allowed: hasScreen)
                 permission("Accessibility", allowed: hasAccessibility)
                 Spacer(minLength: 0)
                 if !permissionOK {
-                    Button("Settings…") {
+                    Button {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
                             NSWorkspace.shared.open(url)
                         }
-                    }
+                    } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("Privacy & Security settings")
                     .help("Manually enable Porthole in Privacy & Security. Porthole cannot grant permissions.")
                 }
                 Button { refreshPermissions() } label: { Image(systemName: "arrow.clockwise") }
@@ -114,15 +106,11 @@ struct PortholeView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(selected == nil || !permissionOK || busy)
             }
-            if !permissionOK {
-                Label("Enable both permissions to preview apps.", systemImage: "lock.shield")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
     }
 
     private func activeSession(_ url: URL) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(fixture != nil ? "Sample window" : (selected?.title ?? "Selected window"))
@@ -130,7 +118,8 @@ struct PortholeView: View {
                     Text("127.0.0.1:\(url.port ?? 0)").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: "lock.shield").foregroundStyle(.secondary)
+                Label("Active", systemImage: "lock.shield.fill")
+                    .font(.caption.weight(.medium)).foregroundStyle(.green)
                     .help("Local authenticated session. Frames are not recorded.")
             }
             if let native {
@@ -218,8 +207,8 @@ struct PortholeView: View {
 struct PortholeApp: App {
     var body: some Scene {
         WindowGroup("Porthole") { PortholeView() }
-            .defaultSize(width: 530, height: 270)
-            .windowResizability(.contentMinSize)
+            .defaultSize(width: 360, height: 126)
+            .windowResizability(.contentSize)
     }
 }
 
