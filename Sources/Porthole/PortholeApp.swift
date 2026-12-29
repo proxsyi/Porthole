@@ -139,9 +139,13 @@ struct PortholeView: View {
                     Text("127.0.0.1:\(url.port ?? 0)").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Label("Active", systemImage: "lock.shield.fill")
-                    .font(.caption.weight(.medium)).foregroundStyle(.green)
-                    .help("Local authenticated session. Frames are not recorded.")
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let failure = native?.lastFailure != nil
+                    Label(failure ? (native?.isRecovering == true ? "Paused" : "Blocked") : "Active",
+                          systemImage: failure ? "exclamationmark.shield" : "lock.shield.fill")
+                        .font(.caption.weight(.medium)).foregroundStyle(failure ? Color.orange : Color.green)
+                        .help("Local authenticated session. Frames are never recorded; a paused or blocked target sends no frames.")
+                }
                 updateMenu
             }
             if let native {

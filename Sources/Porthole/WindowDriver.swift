@@ -21,6 +21,8 @@ struct WindowCandidate: Identifiable, Hashable, Sendable {
 enum WindowDriverError: LocalizedError {
     case permission, invalidTarget, invalidWindow, notFocused, invalidAction, unavailable
     case unsafeWindow(String)
+    case windowNotVisible, windowTransition, inspectionTimeout(Int)
+    case windowIdentityMismatch(String)
     var errorDescription: String? {
         switch self {
         case .permission: "Screen Recording and control of the selected app are required. Grant access manually in System Settings if you choose."
@@ -30,8 +32,34 @@ enum WindowDriverError: LocalizedError {
         case .notFocused: "Input requires the selected native window. Unsupported background actions require the target already be frontmost; Porthole never activates it."
         case .invalidAction: "The requested input is outside the permitted native-window action set."
         case .unavailable: "The selected window could not be captured."
+        case .windowNotVisible: "Preview paused. Return the same selected window to the current desktop; it will resume after verification."
+        case .windowTransition: "Preview paused while the selected window becomes available."
+        case .windowIdentityMismatch(let reason): "Preview blocked: \(reason). Stop and select the development window again."
+        case .inspectionTimeout(let count): "Preview paused: accessibility inspection timed out (\(count) nodes). Retrying safely."
         }
     }
+}
+
+/// Resume only transient availability failures of the already-approved exact
+/// window. A pause invalidates any in-flight proof and never authorizes a new target.
+struct WindowRecoveryState {
+    private(set) var epoch = UUID()
+    private(set) var attempts = 0
+    var isPaused: Bool { attempts > 0 }
+    var delay: Duration {
+        switch attempts { case 0: .milliseconds(500); case 1: .seconds(1); case 2: .seconds(2); default: .seconds(4) }
+    }
+    mutating func pause(for failure: Error) -> Bool {
+        guard let failure = failure as? WindowDriverError else { return false }
+        switch failure {
+        case .windowNotVisible, .windowTransition, .inspectionTimeout:
+            epoch = UUID()
+            attempts = min(3, attempts + 1)
+            return true
+        default: return false
+        }
+    }
+    mutating func didVerify() { attempts = 0 }
 }
 
 @MainActor final class WindowDriver {
@@ -71,11 +99,17 @@ enum WindowDriverError: LocalizedError {
     private let inspector = DispatchQueue(label: "com.proxsyi.porthole.native-inspector", qos: .userInitiated)
     private var inputInProgress = false
     private var approved: WindowCandidate?
+    // The exact AX window itself is independently pinned in addition to CG ID,
+    // bundle, PID and process launch date. A resumed scene cannot substitute a
+    // different native window even if a system window ID were reused.
+    private var approvedAXWindow: AXUIElement?
     private var generation = UUID()
     private var filter: SCContentFilter?
     private var captureTask: Task<Void, Never>?
     private var snapshot: Snapshot?
+    private var recovery = WindowRecoveryState()
     private(set) var lastFailure: String?
+    var isRecovering: Bool { recovery.isPaused && approved != nil }
 
     nonisolated static func hasPermissions(target: String) -> Bool {
         CGPreflightScreenCaptureAccess() && ScopedAccessibility.trusted(target: target)
@@ -136,13 +170,14 @@ enum WindowDriverError: LocalizedError {
         generation = UUID()
         let selectedGeneration = generation
         approved = candidate
+        approvedAXWindow = initial.window
         filter = SCContentFilter(desktopIndependentWindow: selected)
         lastFailure = nil
         captureTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.generation == selectedGeneration else { return }
                 await self.refresh(selectedGeneration)
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: self.recovery.delay)
             }
         }
     }
@@ -152,9 +187,11 @@ enum WindowDriverError: LocalizedError {
         captureTask?.cancel()
         captureTask = nil
         approved = nil
+        approvedAXWindow = nil
         filter = nil
         snapshot = nil
         inputInProgress = false
+        recovery = WindowRecoveryState()
         lastFailure = nil
     }
 
@@ -164,9 +201,27 @@ enum WindowDriverError: LocalizedError {
         captureTask?.cancel()
         captureTask = nil
         approved = nil
+        approvedAXWindow = nil
         filter = nil
         snapshot = nil
+        recovery = WindowRecoveryState()
         lastFailure = (error as? WindowDriverError)?.errorDescription ?? WindowDriverError.unavailable.errorDescription
+    }
+
+    private func handleUnavailable(_ error: Error) {
+        // Repeated polling never keeps a previous frame available during a pause.
+        // Drop the old capture filter as well: a later attempt must select the
+        // same exact window again from fresh ScreenCaptureKit content.
+        guard approved != nil, recovery.pause(for: error) else { block(error); return }
+        snapshot = nil
+        filter = nil
+        lastFailure = (error as? WindowDriverError)?.errorDescription
+    }
+
+    private func verifyPinnedWindow(_ checked: CheckedWindow) throws {
+        guard let approvedAXWindow, CFEqual(approvedAXWindow, checked.window) else {
+            throw WindowDriverError.windowIdentityMismatch("native accessibility window identity changed")
+        }
     }
 
     private func inspectAsync(_ candidate: WindowCandidate) async throws -> CheckedWindow {
@@ -193,17 +248,51 @@ enum WindowDriverError: LocalizedError {
             }
             return snapshot.frame
         } catch {
-            block(error)
+            handleUnavailable(error)
             return nil
         }
     }
 
+    private func freshFilter(_ candidate: WindowCandidate) async throws -> SCContentFilter {
+        _ = try Self.verifiedGeometry(candidate)
+        let content: SCShareableContent
+        do { content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }
+        catch { _ = try Self.verifiedGeometry(candidate); throw error }
+        _ = try Self.verifiedGeometry(candidate)
+        let matches = content.windows.filter {
+            $0.windowID == candidate.windowID && $0.owningApplication?.processID == candidate.pid &&
+            $0.owningApplication?.bundleIdentifier == candidate.bundleIdentifier &&
+            $0.windowLayer == 0 && $0.isOnScreen
+        }
+        // An exact CG window that is temporarily missing from SCK is not a
+        // replacement target. Retry only that same ID; ambiguity is fatal.
+        guard !matches.isEmpty else { throw WindowDriverError.windowTransition }
+        guard matches.count == 1, let window = matches.first else { throw WindowDriverError.windowIdentityMismatch("multiple matching ScreenCaptureKit windows") }
+        return SCContentFilter(desktopIndependentWindow: window)
+    }
+
     private func refresh(_ token: UUID) async {
-        guard generation == token, !inputInProgress, let approved, let filter else { return }
+        guard generation == token, !inputInProgress, let approved else { return }
+        let proofEpoch = recovery.epoch
         do {
+            // While off desktop, the inexpensive geometry/identity check prevents
+            // both AX scans and screen capture. Backoff is bounded and cancellable.
+            _ = try Self.verifiedGeometry(approved)
+            let currentFilter: SCContentFilter
+            if let filter { currentFilter = filter }
+            else {
+                currentFilter = try await freshFilter(approved)
+                guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
+                filter = currentFilter
+            }
             // Complete two proofs on the serial worker; no partial image delivery.
             let first = try await inspectAsync(approved)
-            guard generation == token, !Task.isCancelled, !inputInProgress else { return }
+            guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
+            try verifyPinnedWindow(first)
+            // The worker may have taken several seconds. Verify exact identity,
+            // visibility and geometry again immediately before any pixel capture.
+            let beforeCapture = try Self.verifiedGeometry(approved)
+            guard Self.sameRect(beforeCapture.rect, first.rect) else { snapshot = nil; return }
             let config = SCStreamConfiguration()
             let scale = min(1, 1280 / first.rect.width, 960 / first.rect.height)
             config.width = max(1, Int((first.rect.width * scale).rounded()))
@@ -217,11 +306,20 @@ enum WindowDriverError: LocalizedError {
             config.includeChildWindows = false
             config.scalesToFit = true
             config.preservesAspectRatio = true
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let image: CGImage
+            do { image = try await SCScreenshotManager.captureImage(contentFilter: currentFilter, configuration: config) }
+            catch {
+                // If the original window moved off desktop during SCK capture,
+                // distinguish that verified transient condition. Other SCK failures
+                // remain fail-closed, not silently reclassified for retry.
+                _ = try Self.verifiedGeometry(approved)
+                throw error
+            }
             let capturedAt = ContinuousClock.now
-            guard generation == token, !Task.isCancelled else { return }
+            guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
             let second = try await inspectAsync(approved)
-            guard generation == token, !Task.isCancelled, !inputInProgress else { return }
+            guard generation == token, recovery.epoch == proofEpoch, !Task.isCancelled, !inputInProgress else { return }
+            try verifyPinnedWindow(second)
             guard Self.sameRect(first.rect, second.rect),
                   image.width == config.width, image.height == config.height else {
                 snapshot = nil
@@ -242,9 +340,11 @@ enum WindowDriverError: LocalizedError {
             snapshot = Snapshot(frame: BridgeFrame(jpeg: data as Data, width: image.width, height: image.height,
                                                    elements: second.elements),
                                 rect: second.rect, time: .now, capturedAt: capturedAt)
+            recovery.didVerify()
+            lastFailure = nil
         } catch {
-            guard generation == token else { return }
-            block(error)
+            guard generation == token, recovery.epoch == proofEpoch else { return }
+            handleUnavailable(error)
         }
     }
 
@@ -253,16 +353,21 @@ enum WindowDriverError: LocalizedError {
               snapshot.time.duration(to: .now) < .seconds(2),
               snapshot.capturedAt.duration(to: .now) < .seconds(5) else { throw WindowDriverError.invalidWindow }
         let intent = generation
+        let proofEpoch = recovery.epoch
         inputInProgress = true
         defer { if generation == intent { inputInProgress = false } }
         let checked: CheckedWindow
         do {
             checked = try await inspectAsync(candidate)
-            guard generation == intent, !Task.isCancelled else { throw CancellationError() }
+            guard generation == intent, recovery.epoch == proofEpoch, !Task.isCancelled else { throw CancellationError() }
+            try verifyPinnedWindow(checked)
             let current = try Self.verifiedGeometry(candidate)
             guard Self.sameRect(current.rect, checked.rect) else { throw WindowDriverError.invalidWindow }
         } catch {
-            if generation == intent { block(error) }
+            if generation == intent, recovery.epoch == proofEpoch {
+                if error is CancellationError { self.snapshot = nil }
+                else { handleUnavailable(error) }
+            }
             throw error
         }
         guard Self.sameRect(snapshot.rect, checked.rect),
@@ -523,17 +628,25 @@ enum WindowDriverError: LocalizedError {
     private nonisolated static func verifiedGeometry(_ candidate: WindowCandidate) throws -> (rect: CGRect, title: String) {
         try verifyProcess(candidate)
         guard hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
+        // A missing exact window record during a Space transition is not a
+        // new target. Reacquisition never guesses another ID or owner, and the
+        // pinned AX window must still match before any future capture/input.
         guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, candidate.windowID) as? [[String: Any]],
-              rows.count == 1, let row = rows.first,
-              (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == candidate.windowID,
+              !rows.isEmpty else { throw WindowDriverError.windowTransition }
+        guard rows.count == 1, let row = rows.first else { throw WindowDriverError.windowIdentityMismatch("ambiguous Core Graphics window records") }
+        guard (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == candidate.windowID,
               (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == candidate.pid,
-              (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-              (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
-              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+              (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else {
+            throw WindowDriverError.windowIdentityMismatch("Core Graphics window owner, ID or layer changed")
+        }
+        guard (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true else {
+            throw WindowDriverError.windowNotVisible
+        }
+        guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
               rect.width >= 120, rect.height >= 100,
-              let title = row[kCGWindowName as String] as? String, !title.isEmpty,
-              !sensitive(title) else { throw WindowDriverError.invalidWindow }
+              let title = row[kCGWindowName as String] as? String, !title.isEmpty else { throw WindowDriverError.windowTransition }
+        guard !sensitive(title) else { throw WindowDriverError.unsafeWindow("potentially sensitive window title") }
         return (rect, title)
     }
 
@@ -542,19 +655,19 @@ enum WindowDriverError: LocalizedError {
         let app = AXUIElementCreateApplication(candidate.pid)
         let timeoutResult = AXUIElementSetMessagingTimeout(app, 0.15)
         guard timeoutResult == .success else { throw WindowDriverError.unsafeWindow("AX messaging setup failed (\(timeoutResult.rawValue))") }
-        guard let list = try attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
-            throw WindowDriverError.unsafeWindow("app did not expose a window list")
-        }
+        guard let rawList = try attribute(app, kAXWindowsAttribute) else { throw WindowDriverError.windowTransition }
+        guard let list = rawList as? [AXUIElement] else { throw WindowDriverError.unsafeWindow("malformed accessibility window list") }
         var matches: [AXUIElement] = []
         for window in list {
             guard let windowTitle = try attribute(window, kAXTitleAttribute) as? String,
                   let windowRect = try geometry(window) else {
                 // Refuse an uninspectable sibling rather than guessing.
-                throw WindowDriverError.unsafeWindow("a sibling window lacks verifiable geometry or title")
+                throw WindowDriverError.windowTransition
             }
             if windowTitle == title, sameRect(windowRect, rect) { matches.append(window) }
         }
-        guard matches.count == 1, let window = matches.first else { throw WindowDriverError.invalidWindow }
+        guard !matches.isEmpty else { throw WindowDriverError.windowTransition }
+        guard matches.count == 1, let window = matches.first else { throw WindowDriverError.windowIdentityMismatch("multiple matching accessibility windows") }
         let tree = try inspect(window, inside: rect)
         return CheckedWindow(app: app, window: window, rect: rect, elements: tree.elements,
                              blockedControls: tree.blockedControls, blockedRects: tree.blockedRects,
@@ -769,7 +882,7 @@ enum WindowDriverError: LocalizedError {
                                          "AXTab", "AXLink", "AXMenuButton", "AXScrollArea", "AXStepper"]
         while let item = stack.popLast() {
             guard seen.count < 220 else { throw WindowDriverError.unsafeWindow("accessibility tree exceeds the node budget") }
-            guard ContinuousClock.now < deadline else { throw WindowDriverError.unsafeWindow("accessibility tree exceeded its inspection time budget (\(seen.count) nodes)") }
+            guard ContinuousClock.now < deadline else { throw WindowDriverError.inspectionTimeout(seen.count) }
             if seen.contains(where: { CFEqual($0, item) }) { continue }
             seen.append(item)
             let meta = try metadata(item, verifiedRoot: CFEqual(item, root))
@@ -800,7 +913,7 @@ enum WindowDriverError: LocalizedError {
                 stack.append(contentsOf: children.reversed())
             }
         }
-        guard ContinuousClock.now < deadline else { throw WindowDriverError.unsafeWindow("accessibility tree exceeded its inspection time budget (\(seen.count) nodes)") }
+        guard ContinuousClock.now < deadline else { throw WindowDriverError.inspectionTimeout(seen.count) }
         // No inspectable content beyond the window itself is not a usable proof.
         guard seen.count > 1, !result.isEmpty || !blockedControls.isEmpty else { throw WindowDriverError.unsafeWindow("no inspectable controls found inside selected window") }
         let eligibleOverlays = result.filter { control in
