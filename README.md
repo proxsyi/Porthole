@@ -46,6 +46,16 @@ On macOS 27.3 or later, if App Control shows no prompt, open **System Settings �
 
 The installer adds a local `.porthole/` launcher and configuration, automatically excluded from Git. It never modifies your tracked project files or includes Porthole in production builds. Updating the central Porthole app updates all local installations.
 
+## Gui integration (optional)
+
+Gui supports plain HTML project folders. For a native project, after installing Porthole, run:
+
+```sh
+./scripts/install-gui-adapter --project /path/to/native/project
+```
+
+Open the resulting `.porthole/gui` folder in Gui. Start the approved native preview in Porthole and connect Gui directly to the token-free `http://127.0.0.1:<port>/` address using its already-running app setting. Paste the link from **Copy link** into Porthole’s same-origin masked connection form, not Gui’s address bar. It is Git-ignored, has no dependencies, and does not recreate the app: actual source remains two directories above it. Pixel selections are visual references, not native SwiftUI source mappings. Stop Porthole to revoke access.
+
 ## Features
 
 - **Native preview:** Live frames from the selected window, without a parallel web implementation.

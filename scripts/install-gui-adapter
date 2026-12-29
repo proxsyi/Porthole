@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Install the optional plain-HTML Gui adapter inside an existing ignored Porthole project."""
+import argparse
+import json
+from pathlib import Path
+import tempfile
+import os
+import subprocess
+
+def git(root, *args):
+    return subprocess.run(['git', '-C', str(root), *args], text=True, capture_output=True, check=True).stdout.strip()
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--project', required=True, type=Path)
+    args = parser.parse_args()
+    root = args.project.resolve(strict=True)
+    if Path(git(root, 'rev-parse', '--show-toplevel')).resolve() != root:
+        raise ValueError('Choose the exact consumer Git project root.')
+    if git(root, 'ls-files', '--', '.porthole/'):
+        raise ValueError('Refusing to install into a tracked .porthole directory.')
+    folder = root / '.porthole'
+    config = folder / 'target.json'
+    if folder.is_symlink() or config.is_symlink() or not config.is_file():
+        raise ValueError('Install the exact local Porthole target first.')
+    record = json.loads(config.read_text())
+    if record.get('schema') != 1 or record.get('projectRoot') != str(root) or record.get('capturePolicy') != 'sanitized-development-only':
+        raise ValueError('This is not the recognized local Porthole installation.')
+    adapter = folder / 'gui'
+    if adapter.is_symlink() or (adapter.exists() and not adapter.is_dir()):
+        raise ValueError('Refusing to replace a linked or unrelated adapter directory.')
+    names = ('index.html', 'AGENTS.md')
+    templates = Path(__file__).resolve().parent / 'gui-adapter'
+    for name in names:
+        target = adapter / name
+        if target.is_symlink() or (target.exists() and (not target.is_file() or 'Porthole Gui adapter v1' not in target.read_text())):
+            raise ValueError('Refusing to replace an unrelated adapter file.')
+        git(root, 'check-ignore', '-q', '--', str(target.relative_to(root)))
+    adapter.mkdir(mode=0o700, exist_ok=True)
+    for name in names:
+        fd, temporary = tempfile.mkstemp(dir=adapter, prefix='.porthole-gui-')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write((templates / name).read_bytes())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, adapter / name)
+        finally:
+            if os.path.exists(temporary): os.unlink(temporary)
+    print(f'Local Gui adapter installed: {adapter}')
+    print('Open that folder in Gui; use your active localhost session link only in the preview.')
+
+if __name__ == '__main__':
+    try: main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f'Gui adapter installation failed: {error}')
