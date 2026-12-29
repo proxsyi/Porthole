@@ -54,7 +54,7 @@ The installer adds a local `.porthole/` launcher and configuration, automaticall
 
 ## Updates
 
-Porthole checks the official GitHub releases on launch and offers the release link if a newer stable version is available. It never silently installs or executes downloaded code.
+Official Developer ID–signed releases check for updates on launch and install verified updates automatically. Updates wait until an active preview session ends; both the release feed and archive must pass signature verification. Local development builds check for releases but do not replace themselves with a differently signed application. See [update signing and release instructions](Updates/README.md).
 
 ## Security & limitations
 
