@@ -38,9 +38,11 @@ From your project directory:
 ```
 
 1. Launch your development app.
-2. Click **Screen Recording** and **Accessibility** to open macOS’s permission requests. Grant access if you choose.
+2. Click **Screen Recording** and **App Control** (macOS 27.3 or later) or **Accessibility** (earlier versions) to ask macOS for permission. Grant access if you choose.
 3. Click **Find windows**, select the exact development window, and click **Start**.
 4. Open the preview in your browser or local design tool.
+
+On macOS 27.3 or later, if App Control shows no prompt, open **System Settings → Privacy & Security → System & App Protection Override → +**, select Porthole, choose **Choose Apps**, select only your development app, and select **Ask First**. Return to Porthole and click App Control again. Do not grant control of all apps. Porthole checks the selected bundle’s permission before each native capture or input. See [Apple’s permission changes](https://developer.apple.com/news?id=oqng0zjk).
 
 The installer adds a local `.porthole/` launcher and configuration, automatically excluded from Git. It never modifies your tracked project files or includes Porthole in production builds. Updating the central Porthole app updates all local installations.
 

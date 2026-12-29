@@ -84,7 +84,7 @@ struct PortholeView: View {
             }
             HStack(spacing: 6) {
                 permission("Screen Recording", kind: .screen)
-                permission("Accessibility", kind: .accessibility)
+                permission(permissions.granular ? "App Control" : "Accessibility", kind: .accessibility)
                 Spacer(minLength: 0)
                 if !permissionOK {
                     Button {
@@ -93,7 +93,7 @@ struct PortholeView: View {
                         }
                     } label: { Image(systemName: "gearshape") }
                     .accessibilityLabel("Privacy & Security settings")
-                    .help("Manually enable Porthole in Privacy & Security. Porthole cannot grant permissions.")
+                    .help(permissions.granular ? "Open Privacy & Security → System & App Protection Override to grant only the selected app." : "Manually enable Porthole in Privacy & Security. Porthole cannot grant permissions.")
                 }
                 Button { permissions.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh permissions")
@@ -191,12 +191,20 @@ struct PortholeView: View {
     private func permission(_ name: String, kind: PermissionAccess.Kind) -> some View {
         let allowed = permissions.granted(kind)
         return Button {
+            if kind == .accessibility, permissions.granular {
+                guard let installation, let (_, identifier) = try? WindowDriver.targetIdentity(installation.appURL),
+                      identifier == installation.bundleIdentifier else {
+                    permissions.setTarget(nil); error = "Choose the exact development app first."; return
+                }
+                permissions.setTarget(identifier, name: installation.appURL.deletingPathExtension().lastPathComponent)
+            }
             permissions.requestFromUserClick(kind)
         } label: {
             Label(name, systemImage: allowed ? "checkmark.circle.fill" : "xmark.circle")
                 .font(.caption).foregroundStyle(allowed ? Color.green : Color.secondary)
         }
         .buttonStyle(.borderless)
+        .disabled(!permissions.canRequest(kind) || busy)
         .accessibilityLabel(name + (allowed ? ": granted" : ": not granted"))
         .help(allowed ? "Permission granted. Click to recheck." : "Click to ask macOS for \(name) access.")
     }
@@ -208,8 +216,15 @@ struct PortholeView: View {
         if panel.runModal() == .OK, let url = panel.url { load(url) }
     }
     private func load(_ url: URL) {
-        do { installation = try ProjectInstall.read(url); lastProjectConfigPath = url.resolvingSymlinksInPath().path; candidates = []; selected = nil; error = "" }
-        catch { self.error = error.localizedDescription }
+        do {
+            let project = try ProjectInstall.read(url)
+            let (_, identifier) = try WindowDriver.targetIdentity(project.appURL)
+            guard identifier == project.bundleIdentifier else { throw WindowDriverError.invalidTarget }
+            installation = project
+            permissions.setTarget(identifier, name: project.appURL.deletingPathExtension().lastPathComponent)
+            lastProjectConfigPath = url.resolvingSymlinksInPath().path
+            candidates = []; selected = nil; error = ""
+        } catch { self.error = error.localizedDescription }
     }
     private func discover() async {
         guard let installation, permissionOK else { return }
@@ -230,7 +245,9 @@ struct PortholeView: View {
         } catch { new.stop(); releaseReservation(reservation); self.error = error.localizedDescription }
     }
     private func startNative() async {
-        guard let selected, !running, permissionOK, let reservation = updates.reserveBridge() else { error = "Wait for the update check to finish."; return }
+        permissions.refresh()
+        guard let selected, !running, permissionOK else { error = "Select a window and grant its required permissions."; return }
+        guard let reservation = updates.reserveBridge() else { error = "Wait for the update check to finish."; return }
         bridgeReservation = reservation
         busy = true; defer { busy = false }
         let generation = UUID(); sessionGeneration = generation

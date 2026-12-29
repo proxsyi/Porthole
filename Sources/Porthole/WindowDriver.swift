@@ -21,7 +21,7 @@ enum WindowDriverError: LocalizedError {
     case permission, invalidTarget, invalidWindow, unsafeWindow, notFocused, invalidAction, unavailable
     var errorDescription: String? {
         switch self {
-        case .permission: "Screen Recording and Accessibility permissions are required. Grant these manually in System Settings if you choose."
+        case .permission: "Screen Recording and control of the selected app are required. Grant access manually in System Settings if you choose."
         case .invalidTarget: "Choose a running, explicitly approved development app in your home folder."
         case .invalidWindow: "The selected native window cannot be identified unambiguously."
         case .unsafeWindow: "The accessibility tree is unavailable, ambiguous, or indicates a potentially sensitive surface. Capture and control are blocked."
@@ -53,13 +53,13 @@ enum WindowDriverError: LocalizedError {
     private var snapshot: Snapshot?
     private(set) var lastFailure: String?
 
-    static var hasPermissions: Bool {
-        CGPreflightScreenCaptureAccess() && AXIsProcessTrusted()
+    static func hasPermissions(target: String) -> Bool {
+        CGPreflightScreenCaptureAccess() && ScopedAccessibility.trusted(target: target)
     }
 
     // Deliberately restricted to local development builds owned by the user, not
     // system applications or normal installed third-party applications.
-    private static func targetIdentity(_ url: URL) throws -> (URL, String) {
+    static func targetIdentity(_ url: URL) throws -> (URL, String) {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
         guard canonical.isFileURL, canonical.path.hasPrefix(home + "/"),
@@ -71,8 +71,8 @@ enum WindowDriverError: LocalizedError {
     }
 
     static func discover(bundleURL: URL) async throws -> [WindowCandidate] {
-        guard hasPermissions else { throw WindowDriverError.permission }
         let (canonical, identifier) = try targetIdentity(bundleURL)
+        guard hasPermissions(target: identifier) else { throw WindowDriverError.permission }
         let processes = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
             .filter { $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == canonical && !$0.isTerminated }
         guard processes.count == 1, let process = processes.first, let launched = process.launchDate else {
@@ -93,8 +93,8 @@ enum WindowDriverError: LocalizedError {
 
     func start(_ candidate: WindowCandidate) async throws {
         await stop()
-        guard Self.hasPermissions else { throw WindowDriverError.permission }
         try Self.verifyProcess(candidate)
+        guard Self.hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
         let intent = generation
         let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard generation == intent, !Task.isCancelled else { throw CancellationError() }
@@ -447,8 +447,8 @@ enum WindowDriverError: LocalizedError {
     }
 
     private static func check(_ candidate: WindowCandidate) throws -> CheckedWindow {
-        guard hasPermissions else { throw WindowDriverError.permission }
         try verifyProcess(candidate)
+        guard hasPermissions(target: candidate.bundleIdentifier) else { throw WindowDriverError.permission }
         guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, candidate.windowID) as? [[String: Any]],
               rows.count == 1, let row = rows.first,
               (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == candidate.windowID,
@@ -483,6 +483,7 @@ enum WindowDriverError: LocalizedError {
         switch AXUIElementCopyAttributeValue(element, name as CFString, &result) {
         case .success: return result
         case .attributeUnsupported, .noValue: return nil
+        case .apiDisabled: throw WindowDriverError.permission
         default: throw WindowDriverError.unsafeWindow
         }
     }
