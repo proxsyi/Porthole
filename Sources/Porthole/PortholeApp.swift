@@ -5,7 +5,9 @@ import SwiftUI
 @MainActor
 struct PortholeView: View {
     @StateObject private var bridge = LoopbackBridge()
-    @ObservedObject private var updates = ReleaseUpdateStore.shared
+    @ObservedObject private var updates = SignedUpdateStore.shared
+    @State private var bridgeReservation: UUID?
+    @AppStorage("lastProjectConfigPath") private var lastProjectConfigPath = ""
     @State private var fixture: FixtureDriver?
     @State private var native: WindowDriver?
     @State private var installation: ProjectInstall?
@@ -27,12 +29,13 @@ struct PortholeView: View {
             } else {
                 targetControls
             }
-            if case .available(let version, let url) = updates.state {
+            if updates.isUpdateNotice {
                 HStack {
-                    Label("Update \(version) available", systemImage: "arrow.down.circle").font(.caption)
-                    Spacer()
-                    Button("Release…") { NSWorkspace.shared.open(url) }
-                        .help("Open the official GitHub release. Porthole does not install updates automatically.")
+                    Label(updates.message, systemImage: "arrow.down.circle").font(.caption)
+                    Spacer(minLength: 0)
+                    if !updates.signedUpdaterConfigured {
+                        Button("Release…") { NSWorkspace.shared.open(SignedUpdatePolicy.releasePage) }
+                    }
                 }
             }
             if !error.isEmpty {
@@ -58,6 +61,8 @@ struct PortholeView: View {
         .onAppear {
             if let index = CommandLine.arguments.firstIndex(of: "--project-config"), CommandLine.arguments.indices.contains(index + 1) {
                 load(URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+            } else if !lastProjectConfigPath.isEmpty {
+                load(URL(fileURLWithPath: lastProjectConfigPath))
             }
         }
     }
@@ -116,11 +121,11 @@ struct PortholeView: View {
                 }
                 Spacer()
                 Button("Sample") { Task { await startFixture() } }
-                    .disabled(busy)
+                    .disabled(busy || !updates.canBeginBridge)
                     .help("Try a safe native SwiftUI sample without permissions.")
                 Button("Start", systemImage: "play.fill") { confirmNative = true }
                     .buttonStyle(.borderedProminent)
-                    .disabled(selected == nil || !permissionOK || busy)
+                    .disabled(selected == nil || !permissionOK || busy || !updates.canBeginBridge)
             }
         }
     }
@@ -164,19 +169,23 @@ struct PortholeView: View {
 
     private var updateMenu: some View {
         Menu {
-            Text(updates.state.message)
-            if case .available(_, let url) = updates.state {
-                Button("View official release…") { NSWorkspace.shared.open(url) }
+            Text(updates.message)
+            if updates.signedUpdaterConfigured {
+                Toggle("Check automatically", isOn: Binding(get: { updates.automaticChecks }, set: { updates.setAutomaticChecks($0) }))
+                    .disabled(!updates.canChangeSettings)
+                Toggle("Install automatically", isOn: Binding(get: { updates.automaticInstallation }, set: { updates.setAutomaticInstallation($0) }))
+                    .disabled(!updates.canChangeSettings)
             }
             Button("Check for updates") { Task { await updates.checkNow() } }
-                .disabled(updates.state.checking)
+                .disabled(!updates.canCheck || running)
+            Button("View releases…") { NSWorkspace.shared.open(SignedUpdatePolicy.releasePage) }
         } label: {
             Image(systemName: "arrow.down.circle")
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
         .accessibilityLabel("Software updates")
-        .help(updates.state.message)
+        .help(updates.message)
     }
 
     private func permission(_ name: String, kind: PermissionAccess.Kind) -> some View {
@@ -199,7 +208,7 @@ struct PortholeView: View {
         if panel.runModal() == .OK, let url = panel.url { load(url) }
     }
     private func load(_ url: URL) {
-        do { installation = try ProjectInstall.read(url); candidates = []; selected = nil; error = "" }
+        do { installation = try ProjectInstall.read(url); lastProjectConfigPath = url.resolvingSymlinksInPath().path; candidates = []; selected = nil; error = "" }
         catch { self.error = error.localizedDescription }
     }
     private func discover() async {
@@ -209,35 +218,43 @@ struct PortholeView: View {
         catch { self.error = error.localizedDescription }
     }
     private func startFixture() async {
-        guard !running else { return }
+        guard !running, let reservation = updates.reserveBridge() else { error = "Wait for the update check to finish."; return }
+        bridgeReservation = reservation
         busy = true; defer { busy = false }
         let generation = UUID(); sessionGeneration = generation
         let new = FixtureDriver(visible: true)
         do {
             try await bridge.start(handler: { try await new.perform($0) }, frame: { new.frame() })
-            guard sessionGeneration == generation else { bridge.stop(); new.stop(); return }
+            guard sessionGeneration == generation else { bridge.stop(); new.stop(); releaseReservation(reservation); return }
             fixture = new; error = ""
-        } catch { new.stop(); self.error = error.localizedDescription }
+        } catch { new.stop(); releaseReservation(reservation); self.error = error.localizedDescription }
     }
     private func startNative() async {
-        guard let selected, !running, permissionOK else { return }
+        guard let selected, !running, permissionOK, let reservation = updates.reserveBridge() else { error = "Wait for the update check to finish."; return }
+        bridgeReservation = reservation
         busy = true; defer { busy = false }
         let generation = UUID(); sessionGeneration = generation
         let new = WindowDriver()
         do {
             try await new.start(selected)
-            guard sessionGeneration == generation else { await new.stop(); return }
+            guard sessionGeneration == generation else { await new.stop(); releaseReservation(reservation); return }
             try await bridge.start(handler: { try await new.perform($0) }, frame: { new.frame() })
-            guard sessionGeneration == generation else { bridge.stop(); await new.stop(); return }
+            guard sessionGeneration == generation else { bridge.stop(); await new.stop(); releaseReservation(reservation); return }
             native = new; error = ""
-        } catch { await new.stop(); self.error = error.localizedDescription }
+        } catch { await new.stop(); releaseReservation(reservation); self.error = error.localizedDescription }
     }
+    private func releaseReservation(_ token: UUID) {
+        if bridgeReservation == token { bridgeReservation = nil }
+        updates.releaseBridge(token)
+    }
+
     private func stop() async {
         sessionGeneration = UUID()
         bridge.stop()
         fixture?.stop(); fixture = nil
         if let native { await native.stop() }
         native = nil; error = ""
+        if let reservation = bridgeReservation { releaseReservation(reservation) }
     }
 }
 
@@ -253,6 +270,9 @@ struct PortholeApp: App {
 /// accesses another app, activates the system, or stores frames.
 @main struct PortholeEntry {
     @MainActor static func main() {
+        #if DEBUG
+        if SparkleUpdateFixture.runIfConfigured() { return }
+        #endif
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--fixture-server" {
             let app = NSApplication.shared
             app.setActivationPolicy(.prohibited)

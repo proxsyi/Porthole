@@ -1,0 +1,96 @@
+#!/bin/bash
+# Prepare local release assets only. Never upload or notarize a bundle.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -ne 2 ]]; then
+    echo "Usage: scripts/prepare-update /path/to/signed-and-stapled/Porthole.app /path/to/new-release-assets" >&2
+    exit 2
+fi
+app="$1"
+out="$2"
+scratch="${PORTHOLE_SWIFT_BUILD_ROOT:-$HOME/Library/Caches/Porthole/swift-build}"
+tools="$scratch/artifacts/sparkle/Sparkle/bin"
+account="com.proxsyi.porthole.sparkle"
+public="$(tr -d '[:space:]' < Updates/public-key.txt)"
+[[ -d "$app" && "$(basename "$app")" == "Porthole.app" && ! -e "$out" ]] || { echo "Provide Porthole.app and a new output directory." >&2; exit 2; }
+[[ -x "$tools/generate_keys" && -x "$tools/sign_update" ]] || { echo "Build the pinned Sparkle package first." >&2; exit 1; }
+codesign --verify --strict --deep "$app"
+if ! codesign -dv --verbose=4 "$app" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    echo "An approved Developer ID-signed release bundle is required. An ad-hoc preview cannot be published." >&2
+    exit 1
+fi
+# Validation only: the maintainer must separately authorize and perform notarization.
+xcrun stapler validate "$app"
+version="$(python3 - "$app/Contents/Info.plist" "$public" <<'PY'
+import plistlib, re, sys
+with open(sys.argv[1], 'rb') as file:
+    config = plistlib.load(file)
+expected = {
+    "CFBundleIdentifier": "com.proxsyi.porthole.dev",
+    "SUFeedURL": "https://github.com/proxsyi/Porthole/releases/latest/download/appcast.xml",
+    "SUPublicEDKey": sys.argv[2],
+    "SUVerifyUpdateBeforeExtraction": True,
+    "SURequireSignedFeed": True,
+    "SURequireFeedBundleIdentifier": True,
+    "SUSignedFeedFailureExpirationInterval": 0,
+    "SUAllowsKeyRotationBeforeExtraction": False,
+    "SUAllowsPackageUpdates": False,
+}
+for key, value in expected.items():
+    if config.get(key) != value:
+        raise SystemExit(f"Release bundle has incorrect update configuration: {key}")
+version = config.get("CFBundleShortVersionString", "")
+build = config.get("CFBundleVersion", "")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not re.fullmatch(r"[1-9][0-9]*", build):
+    raise SystemExit("Use a semantic release version and a positive monotonically increasing build number.")
+print(version)
+PY
+)"
+# -p prints the existing public key only; it never generates or exports a private key.
+[[ "$("$tools/generate_keys" --account "$account" -p | tr -d '[:space:]')" == "$public" ]] || { echo "The existing dedicated Keychain signing key does not match the release public key." >&2; exit 1; }
+parent="$(dirname "$out")"
+mkdir -p "$parent"
+stage="$(mktemp -d "$parent/.porthole-release.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+archive="$stage/Porthole-$version.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+signature="$("$tools/sign_update" --account "$account" -p "$archive")"
+APPCAST_SIGNATURE="$signature" python3 - "$app/Contents/Info.plist" "$archive" "$stage/appcast.xml" <<'PY'
+import base64, datetime, email.utils, os, plistlib, sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+with open(sys.argv[1], 'rb') as file:
+    config = plistlib.load(file)
+archive = Path(sys.argv[2])
+signature = os.environ["APPCAST_SIGNATURE"]
+if len(base64.b64decode(signature, validate=True)) != 64:
+    raise SystemExit("Invalid Sparkle archive signature.")
+version = config["CFBundleShortVersionString"]
+ns = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+ET.register_namespace("sparkle", ns)
+rss = ET.Element("rss", {"version": "2.0"})
+channel = ET.SubElement(rss, "channel")
+ET.SubElement(channel, "title").text = "Porthole Updates"
+ET.SubElement(channel, "link").text = "https://github.com/proxsyi/Porthole"
+ET.SubElement(channel, f"{{{ns}}}bundleIdentifier").text = config["CFBundleIdentifier"]
+item = ET.SubElement(channel, "item")
+ET.SubElement(item, "title").text = f"Porthole {version}"
+ET.SubElement(item, "pubDate").text = email.utils.format_datetime(datetime.datetime.now(datetime.timezone.utc))
+ET.SubElement(item, f"{{{ns}}}version").text = config["CFBundleVersion"]
+ET.SubElement(item, f"{{{ns}}}shortVersionString").text = version
+ET.SubElement(item, f"{{{ns}}}minimumSystemVersion").text = config["LSMinimumSystemVersion"]
+ET.SubElement(item, "enclosure", {
+    "url": f"https://github.com/proxsyi/Porthole/releases/download/v{version}/{archive.name}",
+    f"{{{ns}}}edSignature": signature,
+    "length": str(archive.stat().st_size),
+    "type": "application/octet-stream",
+})
+ET.indent(rss)
+ET.ElementTree(rss).write(sys.argv[3], encoding="utf-8", xml_declaration=True)
+PY
+"$tools/sign_update" --account "$account" "$stage/appcast.xml"
+"$tools/sign_update" --account "$account" --verify "$archive" "$signature"
+"$tools/sign_update" --account "$account" --verify "$stage/appcast.xml"
+mv "$stage" "$out"
+echo "Prepared signed local release assets in $out (tag v$version). Nothing uploaded."

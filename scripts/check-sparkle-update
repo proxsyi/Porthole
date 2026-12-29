@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Exercise actual Porthole Sparkle updates with ephemeral keys and a loopback feed.
+
+Only uniquely identified fixture bundles beneath a private temporary directory are
+ever launched or replaced. The installed development app and production signing
+key are never accessed.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import plistlib
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+
+PROJECT = Path(__file__).resolve().parents[1]
+CACHE = Path.home() / "Library/Caches/Porthole"
+SCRATCH = CACHE / "swift-build"
+TOOLS = SCRATCH / "artifacts/sparkle/Sparkle/bin"
+SIGN = TOOLS / "sign_update"
+PREFIX = "com.proxsyi.porthole.updatefixture."
+TIMEOUT = 75
+
+def run(args, *, env=None, check=True, timeout=120):
+    return subprocess.run([str(x) for x in args], cwd=PROJECT, env=env, check=check,
+                          capture_output=True, text=True, timeout=timeout)
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def plist(bundle):
+    return plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+
+def file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def make_key(seedfile: Path) -> str:
+    # Sparkle's current sign_update supports base64-encoded 32-byte Ed25519
+    # seeds. A separate random seed never enters argv, stdout or Keychain.
+    seed = secrets.token_bytes(32)
+    fd = os.open(seedfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as key:
+        key.write(base64.b64encode(seed))
+    swift_source = """
+import CryptoKit
+import Foundation
+let encoded = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
+guard let seed = Data(base64Encoded: encoded), seed.count == 32 else { fatalError("test seed") }
+let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+print(key.publicKey.rawRepresentation.base64EncodedString())
+"""
+    result = run(["/usr/bin/swift", "-e", swift_source, str(seedfile)], timeout=45)
+    public = result.stdout.strip()
+    require(len(base64.b64decode(public, validate=True)) == 32, "invalid fixture public key")
+    return public
+
+class FixtureServer:
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.requests: list[tuple[str, int]] = []
+        owner = self
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(folder), **kwargs)
+            def do_GET(self):
+                if self.path not in ("/appcast.xml", "/update.zip"):
+                    self.send_error(404)
+                    return
+                super().do_GET()
+            def do_HEAD(self):
+                if self.path not in ("/appcast.xml", "/update.zip"):
+                    self.send_error(404)
+                    return
+                super().do_HEAD()
+            def log_request(self, code="-", size="-"):
+                owner.requests.append((urlsplit(self.path).path, int(code) if str(code).isdigit() else 0))
+            def log_message(self, *_):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+    def __enter__(self):
+        self.thread.start()
+        return self
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+    def saw(self, path):
+        return any(p == path and code in (200, 206) for p, code in self.requests)
+
+def build_bundle(root: Path, bundle_id: str, version: str, build: int,
+                 feed: str, key: str, status: Path) -> Path:
+    require(bundle_id.startswith(PREFIX), "refusing non-fixture bundle identity")
+    require(urlsplit(feed).hostname == "127.0.0.1", "refusing non-loopback feed")
+    result = run([PROJECT / "scripts/build-preview"], env={
+        **os.environ,
+        "PORTHOLE_UPDATE_FIXTURE": "1",
+        "PORTHOLE_BUILD_ROOT": str(root),
+        "PORTHOLE_SWIFT_BUILD_ROOT": str(SCRATCH),
+        "PORTHOLE_FIXTURE_BUNDLE_ID": bundle_id,
+        "PORTHOLE_FIXTURE_NAME": "Porthole Update Fixture",
+        "PORTHOLE_FIXTURE_VERSION": version,
+        "PORTHOLE_FIXTURE_BUILD": str(build),
+        "PORTHOLE_FIXTURE_FEED_URL": feed,
+        "PORTHOLE_FIXTURE_PUBLIC_KEY": key,
+        "PORTHOLE_FIXTURE_STATUS_PATH": str(status),
+    }, timeout=180)
+    bundle = root / "Porthole.app"
+    require(bundle.is_dir(), f"fixture build did not create app: {result.stderr[-500:]}")
+    info = plist(bundle)
+    expected = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": str(build),
+        "SUFeedURL": feed,
+        "SUPublicEDKey": key,
+        "PortholeFixtureStatusPath": str(status),
+        "SURequireSignedFeed": True,
+        "SURequireFeedBundleIdentifier": True,
+        "SUVerifyUpdateBeforeExtraction": True,
+        "SUSignedFeedFailureExpirationInterval": 0,
+        "SUAllowsKeyRotationBeforeExtraction": False,
+    }
+    for field, expected_value in expected.items():
+        require(info.get(field) == expected_value, f"fixture configuration mismatch: {field}")
+    run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle])
+    return bundle
+
+def create_feed(server: FixtureServer, folder: Path, bundle_id: str, archive: Path,
+                good_seed: Path, archive_seed: Path, should_succeed: bool):
+    signature = run([SIGN, "--ed-key-file", archive_seed, "-p", archive]).stdout.strip()
+    require(len(base64.b64decode(signature, validate=True)) == 64, "invalid archive signature")
+    verification = run([SIGN, "--verify", "--ed-key-file", good_seed, archive, signature], check=False)
+    require((verification.returncode == 0) == should_succeed,
+            "test archive signature did not match intended scenario")
+    appcast = folder / "appcast.xml"
+    appcast.write_text(f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Isolated Porthole Update Fixture</title>
+    <link>{server.url}/appcast.xml</link>
+    <description>Disposable local Sparkle verification only.</description>
+    <sparkle:bundleIdentifier>{bundle_id}</sparkle:bundleIdentifier>
+    <item>
+      <title>Fixture version 0.1.1</title>
+      <sparkle:version>2</sparkle:version>
+      <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <enclosure url="{server.url}/update.zip" sparkle:edSignature="{signature}"
+                 length="{archive.stat().st_size}" type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>
+""", encoding="utf-8")
+    # Both scenarios have a correctly signed, bundle-bound appcast. Only the
+    # negative case's archive signature is made with the wrong disposable key.
+    run([SIGN, "--ed-key-file", good_seed, appcast])
+    run([SIGN, "--verify", "--ed-key-file", good_seed, appcast])
+
+def read_status(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+def fixture_pid_persists(pid, executable):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    result = run(["/bin/ps", "-p", str(pid), "-o", "command="], check=False, timeout=5)
+    command = result.stdout.strip()
+    return result.returncode == 0 and (
+        command == str(executable) or command.startswith(str(executable) + " "))
+
+def stop_fixture_process(pid, executable):
+    if not fixture_pid_persists(pid, executable):
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(20):
+        if not fixture_pid_persists(pid, executable):
+            return
+        time.sleep(0.15)
+    if fixture_pid_persists(pid, executable):
+        os.kill(pid, signal.SIGKILL)
+
+def clean_fixture_state(bundle_id):
+    require(bundle_id.startswith(PREFIX), "refusing non-fixture cleanup")
+    run(["/usr/bin/defaults", "delete", bundle_id], check=False)
+    paths = [
+        Path.home() / "Library/Caches" / bundle_id,
+        Path.home() / "Library/Application Support" / bundle_id,
+        Path.home() / "Library/Preferences" / (bundle_id + ".plist"),
+        Path.home() / "Library/Saved Application State" / (bundle_id + ".savedState"),
+    ]
+    for path in paths:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+def rejected_signature(status):
+    # Sparkle wraps pre-extraction EdDSA failures in an installation error;
+    # require a specific signature rejection, not just the broad failure.
+    def signature_code(value):
+        if isinstance(value, dict):
+            return any((key.lower().endswith("code") and item == 3001) or signature_code(item)
+                       for key, item in value.items())
+        if isinstance(value, list):
+            return any(signature_code(item) for item in value)
+        return False
+    text = json.dumps(status, sort_keys=True).lower()
+    return status.get("phase") == "failed" and (
+        signature_code(status) or "signature validation before unarchiving failed" in text or
+        ("signature" in text and ("ed25519" in text or "eddsa" in text or "ed)dsa" in text)))
+
+
+def run_case(root: Path, good_seed: Path, good_public: str, wrong_seed: Path, good: bool):
+    name = "valid" if good else "wrong-signature"
+    folder = root / name
+    folder.mkdir(mode=0o700)
+    served = folder / "feed"
+    served.mkdir(mode=0o700)
+    status = folder / "status.json"
+    bundle_id = PREFIX + uuid.uuid4().hex
+    process = None
+    executable = None
+    pids = set()
+    try:
+        with FixtureServer(served) as server:
+            feed = server.url + "/appcast.xml"
+            old = build_bundle(folder / "installed", bundle_id, "0.1.0", 1, feed, good_public, status)
+            new = build_bundle(folder / "candidate", bundle_id, "0.1.1", 2, feed, good_public, status)
+            executable = old / "Contents/MacOS/Porthole"
+            archive = served / "update.zip"
+            run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", new, archive])
+            create_feed(server, served, bundle_id, archive, good_seed, good_seed if good else wrong_seed, good)
+            old_info_hash = file_digest(old / "Contents/Info.plist")
+            old_binary_hash = file_digest(executable)
+            with (folder / "fixture.log").open("wb") as log:
+                # Metadata-triggered debug-only path prevents normal app startup
+                # and survives Sparkle's relaunch without passing custom args.
+                process = subprocess.Popen([str(executable)], stdout=log, stderr=subprocess.STDOUT,
+                                           stdin=subprocess.DEVNULL, start_new_session=True,
+                                           cwd=str(folder))
+                pids.add(process.pid)
+                deadline = time.monotonic() + TIMEOUT
+                statuses = []
+                while time.monotonic() < deadline:
+                    state = read_status(status)
+                    if state:
+                        if not statuses or statuses[-1] != state:
+                            statuses.append(state)
+                        pid = state.get("pid")
+                        if isinstance(pid, int):
+                            pids.add(pid)
+                        if good and state.get("version") == "0.1.1":
+                            require(pid != process.pid, "new version did not relaunch into a different process")
+                            require(fixture_pid_persists(pid, executable), "relaunched fixture process was not verified")
+                            info = plist(old)
+                            require(info.get("CFBundleIdentifier") == bundle_id and
+                                    info.get("CFBundleShortVersionString") == "0.1.1" and
+                                    info.get("CFBundleVersion") == "2" and
+                                    info.get("SUPublicEDKey") == good_public,
+                                    "installed bundle identity/version/key mismatch")
+                            run(["/usr/bin/codesign", "--verify", "--deep", "--strict", old])
+                            require(server.saw("/appcast.xml") and server.saw("/update.zip"), "real feed/archive requests not observed")
+                            print("PASS signed feed + signed archive: real Sparkle installed v0.1.1 and relaunched a new fixture PID")
+                            return
+                        if not good and rejected_signature(state):
+                            require(server.saw("/appcast.xml") and server.saw("/update.zip"), "wrong-signature archive was not actually fetched")
+                            require(plist(old).get("CFBundleShortVersionString") == "0.1.0" and
+                                    file_digest(old / "Contents/Info.plist") == old_info_hash and
+                                    file_digest(executable) == old_binary_hash,
+                                    "wrong-signature rejection did not retain original app")
+                            run(["/usr/bin/codesign", "--verify", "--deep", "--strict", old])
+                            print("PASS signed feed + wrong archive signature: Sparkle rejected archive and original v0.1.0 was unchanged")
+                            return
+                        if state.get("phase") == "failed":
+                            raise RuntimeError(f"{name} fixture failed: {json.dumps(state)}")
+                    if not good and process.poll() is not None:
+                        raise RuntimeError("wrong-signature host terminated without verified rejection")
+                    time.sleep(0.15)
+                raise RuntimeError(f"{name} fixture timeout; requests={server.requests}; last status={statuses[-1:]}")
+    finally:
+        if executable:
+            final_status = read_status(status)
+            if isinstance(final_status.get("pid"), int):
+                pids.add(final_status["pid"])
+            for pid in pids:
+                stop_fixture_process(pid, executable)
+        if process:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=3)
+        clean_fixture_state(bundle_id)
+
+def main():
+    require(SIGN.is_file(), "verified Sparkle binary tools not available; run packaging build first")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sparkle-fixture-", dir=CACHE) as temp:
+        root = Path(temp)
+        good_seed, wrong_seed = root / "fixture.key", root / "wrong.key"
+        good_public = make_key(good_seed)
+        make_key(wrong_seed)
+        run_case(root, good_seed, good_public, wrong_seed, True)
+        run_case(root, good_seed, good_public, wrong_seed, False)
+    print("Verified real Sparkle upgrade and signature rejection; disposable fixture processes and keys cleaned.")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        sys.exit(1)

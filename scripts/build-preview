@@ -1,28 +1,178 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cache="${PORTHOLE_BUILD_ROOT:-$HOME/Library/Caches/Porthole}"
-scratch="$cache/swift-build"
+default_cache="$HOME/Library/Caches/Porthole"
+cache="${PORTHOLE_BUILD_ROOT:-$default_cache}"
+scratch="${PORTHOLE_SWIFT_BUILD_ROOT:-$default_cache/swift-build}"
 bundle="$cache/Porthole.app"
-swift build --scratch-path "$scratch"
-binary="$(swift build --scratch-path "$scratch" --show-bin-path)/Porthole"
-mkdir -p "$bundle/Contents/MacOS"
-install -m 0755 "$binary" "$bundle/Contents/MacOS/Porthole"
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleName</key><string>Porthole</string>
-<key>CFBundleDisplayName</key><string>Porthole</string>
-<key>CFBundleExecutable</key><string>Porthole</string>
-<key>CFBundleIdentifier</key><string>com.proxsyi.porthole.dev</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>15.0</string>
-<key>NSHighResolutionCapable</key><true/>
-</dict></plist>
-PLIST
-codesign --force --sign - "$bundle"
-codesign --verify --strict "$bundle"
+fixture="${PORTHOLE_UPDATE_FIXTURE:-0}"
+release="${PORTHOLE_RELEASE_BUILD:-0}"
+[[ "$release" == "0" || "$release" == "1" ]] || { echo "PORTHOLE_RELEASE_BUILD must be 0 or 1." >&2; exit 1; }
+configuration=debug
+if [[ "$release" == "1" ]]; then
+    [[ "$fixture" == "0" ]] || { echo "Release and fixture modes are mutually exclusive." >&2; exit 1; }
+    [[ -n "${PORTHOLE_RELEASE_SIGN_IDENTITY:-}" ]] || { echo "Specify the explicitly authorized Developer ID Application signing identity." >&2; exit 1; }
+    configuration=release
+fi
+mkdir -p "$cache"
+
+# Reject a running preview instead of modifying its mapped executable.
+assert_not_running() {
+    if [[ -e "$bundle/Contents/MacOS/Porthole" ]] &&
+        /usr/sbin/lsof -t "$bundle/Contents/MacOS/Porthole" >/dev/null 2>&1; then
+        echo "Porthole is running from $bundle; stop it or choose a different PORTHOLE_BUILD_ROOT." >&2
+        exit 1
+    fi
+}
+assert_not_running
+stage="$(mktemp -d "$cache/.porthole-package.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+staged_bundle="$stage/Porthole.app"
+mkdir -p "$staged_bundle/Contents/"{MacOS,Frameworks}
+
+# Write configuration before building, so an invalid fixture cannot touch the real app.
+PORTHOLE_PACKAGE_PLIST="$staged_bundle/Contents/Info.plist" \
+PORTHOLE_PACKAGE_ROOT="$cache" PORTHOLE_DEFAULT_ROOT="$default_cache" \
+python3 - <<'PY'
+import base64, os, plistlib, re
+from pathlib import Path
+from urllib.parse import urlsplit
+
+public = Path("Updates/public-key.txt").read_text().strip()
+def valid_key(value):
+    try:
+        return len(base64.b64decode(value, validate=True)) == 32
+    except ValueError:
+        return False
+
+if not valid_key(public):
+    raise SystemExit("Invalid Porthole production public update key.")
+
+config = {
+    "CFBundleName": "Porthole",
+    "CFBundleDisplayName": "Porthole",
+    "CFBundleExecutable": "Porthole",
+    "CFBundleIdentifier": "com.proxsyi.porthole.dev",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": "0.1.0",
+    "CFBundleVersion": "1",
+    "LSMinimumSystemVersion": "15.0",
+    "NSHighResolutionCapable": True,
+    "SUFeedURL": "https://github.com/proxsyi/Porthole/releases/latest/download/appcast.xml",
+    "SUPublicEDKey": public,
+    "SUEnableAutomaticChecks": True,
+    "SUAutomaticallyUpdate": True,
+    "SUAllowsAutomaticUpdates": True,
+    "SUVerifyUpdateBeforeExtraction": True,
+    "SURequireSignedFeed": True,
+    "SURequireFeedBundleIdentifier": True,
+    "SUSignedFeedFailureExpirationInterval": 0,
+    "SUAllowsKeyRotationBeforeExtraction": False,
+    "SUAllowsPackageUpdates": False,
+    "SUEnableJavaScript": False,
+    "SUEnableSystemProfiling": False,
+}
+fixture = os.getenv("PORTHOLE_UPDATE_FIXTURE", "0")
+if fixture not in ("0", "1"):
+    raise SystemExit("PORTHOLE_UPDATE_FIXTURE must be 0 or 1.")
+if fixture == "1":
+    env = os.environ
+    root = Path(env["PORTHOLE_PACKAGE_ROOT"]).resolve()
+    default = Path(env["PORTHOLE_DEFAULT_ROOT"]).resolve()
+    if not env.get("PORTHOLE_BUILD_ROOT") or root == default:
+        raise SystemExit("Test fixtures require a distinct explicit PORTHOLE_BUILD_ROOT.")
+    bundle_id = env.get("PORTHOLE_FIXTURE_BUNDLE_ID", "")
+    version = env.get("PORTHOLE_FIXTURE_VERSION", "")
+    build = env.get("PORTHOLE_FIXTURE_BUILD", "")
+    feed = env.get("PORTHOLE_FIXTURE_FEED_URL", "")
+    key = env.get("PORTHOLE_FIXTURE_PUBLIC_KEY", "")
+    status = env.get("PORTHOLE_FIXTURE_STATUS_PATH", "")
+    if not re.fullmatch(r"com\.proxsyi\.porthole\.updatefixture\.[A-Za-z0-9-]+", bundle_id):
+        raise SystemExit("Fixture bundle ID must be com.proxsyi.porthole.updatefixture.<unique suffix>.")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not re.fullmatch(r"[1-9][0-9]*", build):
+        raise SystemExit("Fixtures require a semantic version and positive numeric build.")
+    url = urlsplit(feed)
+    if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.username or url.password
+        or url.query or url.fragment or not re.fullmatch(r"/[A-Za-z0-9/_-]*appcast\.xml", url.path)):
+        raise SystemExit("Fixture feed must be http://127.0.0.1:<port>/appcast.xml (or a subpath).")
+    if not valid_key(key) or key == public:
+        raise SystemExit("A separate fixture public key is required; never use the production signing key.")
+    if not status or not Path(status).is_absolute() or not Path(status).parent.is_dir():
+        raise SystemExit("Fixture status path must be absolute, with an existing parent directory.")
+    config.update({
+        "CFBundleName": "Porthole Update Fixture",
+        "CFBundleDisplayName": "Porthole Update Fixture",
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": build,
+        "SUFeedURL": feed,
+        "SUPublicEDKey": key,
+        "PortholeFixtureStatusPath": status,
+        "LSUIElement": True,
+        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+    })
+elif any(key.startswith("PORTHOLE_FIXTURE_") for key in os.environ):
+    raise SystemExit("Fixture environment variables require PORTHOLE_UPDATE_FIXTURE=1.")
+
+release = os.getenv("PORTHOLE_RELEASE_BUILD", "0")
+if release == "1":
+    env = os.environ
+    root = Path(env["PORTHOLE_PACKAGE_ROOT"]).resolve()
+    default = Path(env["PORTHOLE_DEFAULT_ROOT"]).resolve()
+    version = env.get("PORTHOLE_RELEASE_VERSION", "")
+    build = env.get("PORTHOLE_RELEASE_BUILD_NUMBER", "")
+    if not env.get("PORTHOLE_BUILD_ROOT") or root == default or (root / "Porthole.app").exists():
+        raise SystemExit("Release packaging requires a new, separate, explicit PORTHOLE_BUILD_ROOT.")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not re.fullmatch(r"[1-9][0-9]*", build):
+        raise SystemExit("Specify PORTHOLE_RELEASE_VERSION (semantic version) and PORTHOLE_RELEASE_BUILD_NUMBER (positive integer).")
+    config.update({"CFBundleShortVersionString": version, "CFBundleVersion": build})
+elif any(key in os.environ for key in ("PORTHOLE_RELEASE_VERSION", "PORTHOLE_RELEASE_BUILD_NUMBER", "PORTHOLE_RELEASE_SIGN_IDENTITY")):
+    raise SystemExit("Release environment variables require PORTHOLE_RELEASE_BUILD=1.")
+
+with open(os.environ["PORTHOLE_PACKAGE_PLIST"], "wb") as file:
+    plistlib.dump(config, file)
+PY
+
+# SwiftPM pins the official binary package and checks its published SHA-256.
+swift build --configuration "$configuration" --scratch-path "$scratch"
+binary="$(swift build --configuration "$configuration" --scratch-path "$scratch" --show-bin-path)/Porthole"
+framework="$scratch/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+[[ -x "$binary" && -d "$framework" ]] || { echo "Porthole or its verified Sparkle artifact was not built." >&2; exit 1; }
+codesign --verify --strict --deep "$framework"
+install -m 0755 "$binary" "$staged_bundle/Contents/MacOS/Porthole"
+# ditto preserves Sparkle's framework layout (including relative symlinks and signed helpers).
+ditto "$framework" "$staged_bundle/Contents/Frameworks/Sparkle.framework"
+if [[ "$release" == "1" ]]; then
+    # Official Sparkle manual distribution signing sequence, inside-out:
+    # https://sparkle-project.org/documentation/sandboxing/#code-signing
+    identity="$PORTHOLE_RELEASE_SIGN_IDENTITY"
+    embedded="$staged_bundle/Contents/Frameworks/Sparkle.framework"
+    version_dir="$embedded/Versions/B"
+    codesign --force --sign "$identity" --timestamp --options runtime "$version_dir/XPCServices/Installer.xpc"
+    codesign --force --sign "$identity" --timestamp --options runtime --preserve-metadata=entitlements "$version_dir/XPCServices/Downloader.xpc"
+    codesign --force --sign "$identity" --timestamp --options runtime "$version_dir/Autoupdate"
+    codesign --force --sign "$identity" --timestamp --options runtime "$version_dir/Updater.app"
+    codesign --force --sign "$identity" --timestamp --options runtime "$embedded"
+    codesign --force --sign "$identity" --timestamp --options runtime "$staged_bundle"
+    if ! codesign -dv --verbose=4 "$staged_bundle" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+        echo "Release signing requires a Developer ID Application identity." >&2
+        exit 1
+    fi
+else
+    codesign --force --sign - "$staged_bundle"
+fi
+codesign --verify --strict --deep "$staged_bundle"
+
+assert_not_running
+if [[ -e "$bundle" ]]; then
+    # Preserve the last build until the new, already verified one has moved into place.
+    backup="$stage/previous.app"
+    mv "$bundle" "$backup"
+    if ! mv "$staged_bundle" "$bundle"; then
+        mv "$backup" "$bundle"
+        exit 1
+    fi
+else
+    mv "$staged_bundle" "$bundle"
+fi
 echo "$bundle"
