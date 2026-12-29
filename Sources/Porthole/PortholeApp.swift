@@ -14,11 +14,10 @@ struct PortholeView: View {
     @State private var busy = false
     @State private var sessionGeneration = UUID()
     @State private var confirmNative = false
-    @State private var hasScreen = CGPreflightScreenCaptureAccess()
-    @State private var hasAccessibility = AXIsProcessTrusted()
+    @StateObject private var permissions = PermissionAccess()
 
     private var running: Bool { bridge.url != nil }
-    private var permissionOK: Bool { hasScreen && hasAccessibility }
+    private var permissionOK: Bool { permissions.allGranted }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -43,6 +42,9 @@ struct PortholeView: View {
             Text("Share only the selected development window. Do not open credentials, private data or production accounts. Unsafe or unsupported surfaces block capture or input.")
         }
         .onDisappear { Task { await stop() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissions.refresh()
+        }
         .onAppear {
             if let index = CommandLine.arguments.firstIndex(of: "--project-config"), CommandLine.arguments.indices.contains(index + 1) {
                 load(URL(fileURLWithPath: CommandLine.arguments[index + 1]))
@@ -65,8 +67,8 @@ struct PortholeView: View {
                     .help("Open a project's local .porthole/target.json")
             }
             HStack(spacing: 6) {
-                permission("Screen Recording", allowed: hasScreen)
-                permission("Accessibility", allowed: hasAccessibility)
+                permission("Screen Recording", kind: .screen)
+                permission("Accessibility", kind: .accessibility)
                 Spacer(minLength: 0)
                 if !permissionOK {
                     Button {
@@ -77,9 +79,12 @@ struct PortholeView: View {
                     .accessibilityLabel("Privacy & Security settings")
                     .help("Manually enable Porthole in Privacy & Security. Porthole cannot grant permissions.")
                 }
-                Button { refreshPermissions() } label: { Image(systemName: "arrow.clockwise") }
+                Button { permissions.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Refresh permissions")
                     .help("Recheck permissions without requesting access.")
+            }
+            if let hint = permissions.hint {
+                Text(hint).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             HStack {
@@ -145,14 +150,17 @@ struct PortholeView: View {
         }
     }
 
-    private func permission(_ name: String, allowed: Bool) -> some View {
-        Label(name, systemImage: allowed ? "checkmark.circle.fill" : "xmark.circle")
-            .font(.caption).foregroundStyle(allowed ? Color.green : Color.secondary)
-            .accessibilityLabel(name + (allowed ? ": granted" : ": not granted"))
-    }
-    private func refreshPermissions() {
-        hasScreen = CGPreflightScreenCaptureAccess()
-        hasAccessibility = AXIsProcessTrusted()
+    private func permission(_ name: String, kind: PermissionAccess.Kind) -> some View {
+        let allowed = permissions.granted(kind)
+        return Button {
+            permissions.requestFromUserClick(kind)
+        } label: {
+            Label(name, systemImage: allowed ? "checkmark.circle.fill" : "xmark.circle")
+                .font(.caption).foregroundStyle(allowed ? Color.green : Color.secondary)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(name + (allowed ? ": granted" : ": not granted"))
+        .help(allowed ? "Permission granted. Click to recheck." : "Click to ask macOS for \(name) access.")
     }
     private func chooseInstallation() {
         let panel = NSOpenPanel()

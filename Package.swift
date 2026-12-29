@@ -5,5 +5,5 @@ let package = Package(
     name: "Porthole",
     platforms: [.macOS(.v15)],
     products: [.executable(name: "Porthole", targets: ["Porthole"])],
-    targets: [.executableTarget(name: "Porthole")]
+    targets: [.executableTarget(name: "Porthole"), .testTarget(name: "PortholeTests", dependencies: ["Porthole"])]
 )
