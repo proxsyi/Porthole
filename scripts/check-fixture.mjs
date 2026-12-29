@@ -53,7 +53,7 @@ try {
   const incremented=await eventually(async()=>{const f=await getFrame();return digest(f)!==digest(initial)?f:null},'counter changes actual native pixels');
   await writeFile(dir+'/incremented.jpg',incremented);
   await clickRole('text field');
-  await evalJS("document.querySelector('#text').value='PORTHOLE TEST';document.querySelector('#send').click()");
+  await evalJS("document.querySelector('#typing').open=true;document.querySelector('#text').value='PORTHOLE TEST';document.querySelector('#send').click()");
   await eventually(()=>evalJS("document.querySelector('#text').value===''"),'native text input confirmed');
   await waitTime(350);
   const edited=await getFrame();assert.notEqual(digest(edited),digest(incremented));await writeFile(dir+'/edited.jpg',edited);

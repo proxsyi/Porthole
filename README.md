@@ -15,10 +15,10 @@ Build once on your Mac (Xcode / Swift 6 required):
 open "$HOME/Library/Caches/Porthole/Porthole.app"
 ```
 
-1. Start **Safe fixture** in Porthole to explore it without any security permissions.
-2. Click **Open local preview**. Try Increment, the practice text field, scrolling, and resize.
-3. Enable **Accessibility overlay** to inspect measured control regions.
-4. Stop the session from Porthole when finished. Closing the control window also stops access.
+1. Choose **Sample** in Porthole to explore it without any security permissions.
+2. Click **Open preview**. Try Increment, the practice text field, scrolling, and resize.
+3. Enable **Overlay** to inspect measured control regions.
+4. Choose **Stop** in Porthole when finished. Closing the control window also stops access.
 
 The fixture is an actual native SwiftUI window rendered through AppKit. Its driver routes supported actions to the same local fixture model as the native controls. It uses synthetic data only.
 
@@ -40,7 +40,7 @@ Open that project's local launcher:
 
 The installer creates the local target record and launcher under `.porthole/`, adds `/.porthole/` to that repository's **local** `.git/info/exclude`, and verifies Git ignores the installation. It refuses tracked files, unrecognized installations and mismatched app identities. It never edits the tracked `.gitignore` or copies Porthole into the release. Re-run the installer when the app path changes. Updating the central Porthole app updates all installations.
 
-Start your development app yourself. In Porthole, select its project installation, check the permissions, find the matching window, and explicitly approve the selected window. Porthole does not launch or select arbitrary user windows from the web.
+Start your development app yourself. In Porthole, select its project installation, check the two permission indicators (use Settings and Refresh as needed), find and select the exact window, and press Start to approve it. Porthole does not launch or select arbitrary user windows from the web.
 
 ## How it works
 
@@ -49,7 +49,7 @@ Start your development app yourself. In Porthole, select its project installatio
 | Native selector | Select one exact development app/window; explicit start, stop and status |
 | Window driver | ScreenCaptureKit window-only snapshots; accessibility-tree verification, geometry and constrained native input |
 | Local bridge | IPv4 loopback on an ephemeral port, cryptographic per-session bearer, exact Host/Origin checks, bounded requests |
-| Browser | Live JPEG frames, click/text/scroll/resize, optional inert accessibility role overlay |
+| Browser | Live JPEG frames, click/type/scroll/resize, optional overlay and plain-text disclosure |
 
 The native driver uses public ScreenCaptureKit and Accessibility APIs. A fresh identity/AX check brackets capture and precedes delivery and input. Only the selected window is captured; no screen, microphone, system audio, recordings, or cloud services. A new session uses a new token; the browser removes the fragment from its URL and does not persist the token. Stop invalidates the session and closes the listener. Hidden tabs discard displayed frames and pause polling.
 

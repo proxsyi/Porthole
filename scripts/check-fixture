@@ -9,7 +9,7 @@ tmp="$(mktemp -d "$cache/fixture-check.XXXXXX")"
 chmod 700 "$tmp"
 "$binary" --fixture-server "$tmp/ready" >"$tmp/native.log" 2>&1 & native=$!
 "$chrome" --headless --disable-gpu --disable-background-networking --disable-sync --no-first-run --remote-debugging-port=0 --user-data-dir="$tmp/chrome" --window-size=1160,860 about:blank >"$tmp/chrome.log" 2>&1 & browser=$!
-trap 'kill "$native" "$browser" 2>/dev/null || true; rm -f "$tmp/ready" "$tmp"/{before,incremented,edited,final}.jpg; rm -rf "$tmp/chrome"' EXIT
+trap 'kill "$native" "$browser" 2>/dev/null || true; wait "$native" "$browser" 2>/dev/null || true; rm -f "$tmp/ready" "$tmp"/{before,incremented,edited,final}.jpg; rm -rf "$tmp/chrome" || true' EXIT
 for _ in {1..120}; do [[ -s "$tmp/ready" && -s "$tmp/chrome/DevToolsActivePort" ]] && break; sleep .1; done
 [[ -s "$tmp/ready" && -s "$tmp/chrome/DevToolsActivePort" ]] || { echo "Isolated fixture/browser did not start." >&2; exit 1; }
 node scripts/check-fixture.mjs "$tmp" "$native"

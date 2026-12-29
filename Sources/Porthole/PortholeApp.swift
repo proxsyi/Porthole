@@ -21,116 +21,35 @@ struct PortholeView: View {
     private var permissionOK: Bool { hasScreen && hasAccessibility }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(alignment: .top) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
                 Image(systemName: "rectangle.inset.filled.and.person.filled")
-                    .font(.system(size: 35, weight: .light)).foregroundStyle(.tint)
-                    .frame(width: 48, height: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Porthole").font(.largeTitle.bold())
-                    Text("A local window into native development.").foregroundStyle(.secondary)
-                }
+                    .font(.title2).foregroundStyle(.tint)
+                Text("Porthole").font(.title2.weight(.semibold))
                 Spacer()
-                Label(running ? "Bridge active" : "Stopped", systemImage: running ? "circle.fill" : "circle")
+                Label(running ? "Active" : "Stopped", systemImage: running ? "circle.fill" : "circle")
                     .foregroundStyle(running ? Color.green : Color.secondary)
-                    .font(.subheadline.weight(.medium)).padding(8)
+                    .font(.caption.weight(.medium))
+                    .help(running ? "The authenticated local bridge is active." : "No capture or local listener is running.")
             }
             Divider()
             if running, let url = bridge.url {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(fixture != nil ? "Safe fixture" : "Approved development window", systemImage: "rectangle.on.rectangle")
-                        .font(.headline)
-                    Text("127.0.0.1:\(url.port ?? 0) · session-authenticated · nothing recorded")
-                        .monospaced().font(.caption).foregroundStyle(.secondary)
-                    Text(bridge.status).font(.subheadline).foregroundStyle(.secondary)
-                    if let native {
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            if let reason = native.lastFailure {
-                                Label(reason, systemImage: "exclamationmark.shield").font(.caption).foregroundStyle(.orange)
-                            } else {
-                                Text("The approved window is monitored before each frame and input.").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    HStack {
-                        Button("Open local preview", systemImage: "arrow.up.right.square") { NSWorkspace.shared.open(url) }
-                            .buttonStyle(.borderedProminent)
-                        Button("Copy link", systemImage: "doc.on.doc") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
-                        }
-                        Spacer()
-                        Button("Stop session", role: .destructive) { Task { await stop() } }
-                    }
-                }
-                .padding(16).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                activeSession(url)
             } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Start with the safe fixture").font(.headline)
-                    Text("A real SwiftUI window with isolated sample controls. No screen or accessibility permissions are needed.")
-                        .foregroundStyle(.secondary)
-                    Button("Start fixture", systemImage: "play.fill") { Task { await startFixture() } }
-                        .buttonStyle(.borderedProminent).disabled(busy)
-                }
-                Divider()
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Development app").font(.headline)
-                    HStack {
-                        Button("Open project installation…", systemImage: "folder") { chooseInstallation() }
-                            .disabled(busy)
-                        Spacer()
-                        Button("Refresh permissions", systemImage: "arrow.clockwise") { refreshPermissions() }
-                    }
-                    HStack(spacing: 16) {
-                        permission("Screen Recording", allowed: hasScreen)
-                        permission("Accessibility", allowed: hasAccessibility)
-                    }
-                    Text("Porthole never requests or grants these permissions. Authorize the app yourself in System Settings only if you want a real development-window session.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let installation {
-                        Text(installation.bundleIdentifier).font(.caption.monospaced()).textSelection(.enabled)
-                        HStack {
-                            Button("Find matching windows") { Task { await discover() } }.disabled(!permissionOK || busy)
-                            Spacer()
-                        }
-                        if !candidates.isEmpty {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(candidates) { item in
-                                        Button {
-                                            selected = item
-                                        } label: {
-                                            HStack {
-                                                Image(systemName: selected?.id == item.id ? "checkmark.circle.fill" : "circle")
-                                                Text(item.title).lineLimit(1)
-                                                Spacer()
-                                            }.padding(6).contentShape(Rectangle())
-                                        }.buttonStyle(.plain)
-                                    }
-                                }
-                            }.frame(maxHeight: 100)
-                            Button("Approve selected window…") { confirmNative = true }
-                                .disabled(selected == nil || !permissionOK || busy)
-                        } else { Text("Only windows belonging to this exact installed development app will be listed.").font(.caption).foregroundStyle(.secondary) }
-                    }
-                }
+                targetControls
             }
             if !error.isEmpty {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
-            Divider()
-            Label("Do not use with credentials, private documents, secure views, or production accounts.", systemImage: "hand.raised")
-                .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(28)
-        .frame(minWidth: 610, minHeight: 570)
-        .confirmationDialog("Approve this sanitized development window?", isPresented: $confirmNative, titleVisibility: .visible) {
+        .padding(20)
+        .frame(minWidth: 490, minHeight: 230, alignment: .topLeading)
+        .confirmationDialog("Start preview?", isPresented: $confirmNative, titleVisibility: .visible) {
             Button("Start local session") { Task { await startNative() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Only the selected development window will be streamed. Do not open sign-in, credentials, personal data, or sensitive custom-drawn content. Porthole stops delivery on uncertain accessibility state. Some inactive-window input is unsupported.")
+            Text("Share only the selected development window. Do not open credentials, private data or production accounts. Unsafe or unsupported surfaces block capture or input.")
         }
         .onDisappear { Task { await stop() } }
         .onAppear {
@@ -140,9 +59,107 @@ struct PortholeView: View {
         }
     }
 
+    private var targetControls: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Target").font(.caption).foregroundStyle(.secondary)
+                    Text(installation?.appURL.deletingPathExtension().lastPathComponent ?? "No project selected")
+                        .font(.headline).lineLimit(1)
+                        .help(installation?.bundleIdentifier ?? "Choose an installed development project.")
+                }
+                Spacer()
+                Button(installation == nil ? "Choose…" : "Change…") { chooseInstallation() }
+                    .disabled(busy)
+                    .help("Open a project's local .porthole/target.json")
+            }
+            HStack(spacing: 12) {
+                permission("Screen Recording", allowed: hasScreen)
+                permission("Accessibility", allowed: hasAccessibility)
+                Spacer(minLength: 0)
+                if !permissionOK {
+                    Button("Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .help("Manually enable Porthole in Privacy & Security. Porthole cannot grant permissions.")
+                }
+                Button { refreshPermissions() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh permissions")
+                    .help("Recheck permissions without requesting access.")
+            }
+            Divider()
+            HStack {
+                if !candidates.isEmpty {
+                    Picker("Window", selection: $selected) {
+                        Text("Choose window").tag(Optional<WindowCandidate>.none)
+                        ForEach(candidates) { item in
+                            Text(item.title).tag(Optional(item))
+                        }
+                    }.labelsHidden()
+                    Button { Task { await discover() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("Refresh windows").help("Find windows in the selected development app.")
+                        .disabled(!permissionOK || busy)
+                } else {
+                    Button("Find windows", systemImage: "rectangle.on.rectangle") { Task { await discover() } }
+                        .disabled(installation == nil || !permissionOK || busy)
+                        .help("Only the exact selected app is searched.")
+                }
+                Spacer()
+                Button("Sample") { Task { await startFixture() } }
+                    .disabled(busy)
+                    .help("Try a safe native SwiftUI sample without permissions.")
+                Button("Start", systemImage: "play.fill") { confirmNative = true }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selected == nil || !permissionOK || busy)
+            }
+            if !permissionOK {
+                Label("Enable both permissions to preview apps.", systemImage: "lock.shield")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func activeSession(_ url: URL) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(fixture != nil ? "Sample window" : (selected?.title ?? "Selected window"))
+                        .font(.headline).lineLimit(1)
+                    Text("127.0.0.1:\(url.port ?? 0)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "lock.shield").foregroundStyle(.secondary)
+                    .help("Local authenticated session. Frames are not recorded.")
+            }
+            if let native {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if let reason = native.lastFailure {
+                        Label(reason, systemImage: "exclamationmark.shield")
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Button("Open preview", systemImage: "arrow.up.right.square") { NSWorkspace.shared.open(url) }
+                    .buttonStyle(.borderedProminent)
+                Button("Copy link", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                }
+                Spacer()
+                Button("Stop", role: .destructive) { Task { await stop() } }
+            }
+        }
+    }
+
     private func permission(_ name: String, allowed: Bool) -> some View {
         Label(name, systemImage: allowed ? "checkmark.circle.fill" : "xmark.circle")
             .font(.caption).foregroundStyle(allowed ? Color.green : Color.secondary)
+            .accessibilityLabel(name + (allowed ? ": granted" : ": not granted"))
     }
     private func refreshPermissions() {
         hasScreen = CGPreflightScreenCaptureAccess()
@@ -201,7 +218,7 @@ struct PortholeView: View {
 struct PortholeApp: App {
     var body: some Scene {
         WindowGroup("Porthole") { PortholeView() }
-            .defaultSize(width: 650, height: 650)
+            .defaultSize(width: 530, height: 270)
             .windowResizability(.contentMinSize)
     }
 }
